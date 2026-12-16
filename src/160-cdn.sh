@@ -995,7 +995,10 @@ cdn_disable_for_inbound() {   # <id>
   if [[ ! -s "$CDN_PROFILES" ]]; then
     sed -i "/^upstream cdn_frontend /d" "$SNI_CONF" 2>/dev/null || true
   fi
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
   hosts_owned_delete "$id" 443
   nginx_reload || true
   audit "cdn:removed inbound=$id origin=$origin cdn=$cdn"

@@ -416,7 +416,11 @@ panel_domain_migrate() {
   # 2) БД панели: webDomain + hosts
   systemctl stop x-ui 2>/dev/null || true
   sqlite3 "$XUI_DB" "UPDATE settings SET value='$new' WHERE key='webDomain';" 2>/dev/null || true
-  sqlite3 "$XUI_DB" "UPDATE hosts SET address='$new' WHERE address='$old';" 2>/dev/null || true
+  # только локальные hosts без привязки к узлам: hosts узлов (другая панель) не наши
+  local _lh_mig _lng_mig
+  _lh_mig=$(xui_local_host_row_sql)
+  _lng_mig=$(_xui_host_ng_guard)
+  sqlite3 "$XUI_DB" "UPDATE hosts SET address='$new' WHERE address='$old' AND $_lh_mig AND $_lng_mig;" 2>/dev/null || true
 
   # 3) nginx: панельные вхождения old → new (домен панели нигде больше не используется)
   local oesc="${old//./\\.}"
@@ -508,8 +512,8 @@ certs_menu() {
   read -rp "$(echo -e "${B}Выбор:${N} ")" action || action="0"
   [[ "$action" == "0" ]] && return 0
   case "$action" in
-    1) certbot renew --quiet && log "OK" || true ;;
-    2) certbot renew --dry-run 2>&1 | tail -20 || true ;;
+    1) certs_renew_run ;;
+    2) certs_renew_run dry ;;
     3) cert_wildcard_issue ;;
     4) wildcard_toggle ;;
     5) xui_cert_menu_helper ;;

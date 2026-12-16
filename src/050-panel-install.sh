@@ -95,8 +95,11 @@ xui_cert_menu_helper() {
   local f
   for f in /etc/nginx/sites-enabled/*.conf /etc/nginx/streams-enabled/*.conf /etc/nginx/sites-enabled/default; do
     [[ -f "$f" ]] || continue
-    if grep -qE '^[[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80[[:space:]]*;' "$f"; then
-      sed -i -E 's/^([[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80[[:space:]]*;)/#ACME80 \1/' "$f"
+    # флаги после порта (default_server, http2 и т.п.) обязательны к учёту:
+    # без них `listen 80 default_server;` не комментировался и acme.sh получал
+    # «порт 80 занят» от nginx, который так и оставался на :80
+    if grep -qE '^[[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80([[:space:]]+[^;]*)?;' "$f"; then
+      sed -i -E 's/^([[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80([[:space:]]+[^;]*)?;)/#ACME80 \1/' "$f"
       touched+=("$f")
     fi
   done
@@ -115,6 +118,12 @@ xui_cert_menu_helper() {
     fi
   else
     log ":80 в nginx-конфигах не найден — освобождать нечего"
+  fi
+  # контрольный факт: порт должен быть реально свободен, иначе acme.sh/панель
+  # снова скажут «порт 80 занят» (несовпадение формата listen уже ловилось)
+  if ss -tlnH "sport = :80" 2>/dev/null | grep -q .; then
+    warn ":80 всё ещё слушается: $(ss -tlnp 2>/dev/null | grep ':80 ' | awk '{print $NF}' | head -1)"
+    warn "  проверь /etc/nginx (listen 80 с флагами) или сторонний сервис на :80"
   fi
 
   # 2) UFW: открыть 80 (ACME стучится извне)

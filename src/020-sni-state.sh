@@ -89,14 +89,17 @@ sni_stale_purge_quiet() {
     [[ -n "$row" ]] && dead+=("$row")
   done < <(sni_stale_list)
   [[ ${#dead[@]} -eq 0 ]] && return 0
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
   for row in "${dead[@]}"; do
     IFS='|' read -r dom be iid <<<"$row"
     sni_map_remove "$dom"
     [[ -n "$be" && "$be" != "panel_backend" ]] && sni_upstream_remove "$be"
     unset "SNI_USED[$dom]" 2>/dev/null || true
     stack_del_decoy "$dom"
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom';" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom' AND $_lh AND $_lng;" 2>/dev/null || true
     log "Авто-чистка SNI: \"$dom\" → $be (инбаунда #$iid больше нет — удалён в панели)"
   done
   nginx_reload || true

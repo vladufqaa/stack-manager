@@ -308,6 +308,10 @@ $(certbot certonly --standalone --non-interactive --agree-tos \
 
   if [[ -f "$ldir/fullchain.pem" && -f "$ldir/privkey.pem" ]]; then
     log "Линия «$line» готова: $ldir"
+    # если выпуск прошёл standalone-фолбэком — переводим renewal на webroot,
+    # чтобы таймер certbot не спотыкался о занятый nginx'ом :80
+    cert_renewal_hooks_install 2>/dev/null || true
+    cert_renewal_webroot_migrate 2>/dev/null || true
     return 0
   fi
   err "Линия «$line» НЕ выпущена:"
@@ -914,6 +918,138 @@ $(certbot certonly --standalone --non-interactive --agree-tos --keep-until-expir
   mline=$(cert_mirror_to_certroot "$dir" "$d" 2>/dev/null || true)
   [[ -n "$mline" ]] && log "  OK (live: /etc/letsencrypt/live/$d/)" || log "  OK"
   return 0
+}
+
+# =====================================================================
+# БЕЗОПАСНОЕ ПРОДЛЕНИЕ (renew) ВСЕХ СЕРТИФИКАТОВ
+# =====================================================================
+# Проблема: линии, выпущенные standalone (старый x-ui / фолбэк certbot),
+# при продлении пытаются занять :80, а там всегда nginx → «Could not bind
+# TCP port 80 ... already in use» и все renew падают (в т.ч. по таймеру).
+# Решение: перевести renewal-конфиг на webroot (/var/www/html отдаёт
+# стандартный :80-блок stack.conf) + pre/post-хуки, временно открывающие
+# :80 в UFW (наружу 80 закрыт по принципу стека).
+cert_renewal_hooks_install() {
+  [[ -d /etc/letsencrypt ]] || return 0
+  local pre=/etc/letsencrypt/renewal-hooks/pre/stack-acme-ufw-open.sh
+  local post=/etc/letsencrypt/renewal-hooks/post/stack-acme-ufw-close.sh
+  mkdir -p "$(dirname "$pre")" "$(dirname "$post")" 2>/dev/null || true
+  if [[ ! -f "$pre" ]]; then
+    cat > "$pre" <<'UFWPRE'
+#!/usr/bin/env bash
+# stack-manager: на время ACME HTTP-01 временно открыть :80 в UFW
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if ! ufw status 2>/dev/null | grep -qE "^80/tcp[[:space:]]+ALLOW"; then
+    ufw allow 80/tcp comment "acme-temp" >/dev/null 2>&1 || true
+    : > /run/stack-acme-ufw-temp 2>/dev/null || true
+  fi
+fi
+exit 0
+UFWPRE
+    chmod +x "$pre" 2>/dev/null || true
+  fi
+  if [[ ! -f "$post" ]]; then
+    cat > "$post" <<'UFWPOST'
+#!/usr/bin/env bash
+# stack-manager: закрыть :80, открытый pre-хуком stack-acme-ufw-open.sh
+if [ -f /run/stack-acme-ufw-temp ]; then
+  ufw delete allow 80/tcp >/dev/null 2>&1 || true
+  rm -f /run/stack-acme-ufw-temp 2>/dev/null || true
+fi
+exit 0
+UFWPOST
+    chmod +x "$post" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Перевод standalone-линий на webroot (idempotent, с бэкапом renewal-конфигов)
+cert_renewal_webroot_migrate() {
+  local rdir=/etc/letsencrypt/renewal
+  [[ -d "$rdir" ]] || return 0
+  local f auth name certp sans d n=0 bak=""
+  local -a sans_arr=()
+  for f in "$rdir"/*.conf; do
+    [[ -f "$f" ]] || continue
+    auth=$(awk -F= '/^authenticator[[:space:]]*=/{v=$2} END{gsub(/[[:space:]]/,"",v); print v}' "$f" 2>/dev/null || true)
+    [[ "$auth" == "standalone" ]] || continue
+    name=$(basename "$f" .conf)
+    certp=$(awk -F= '/^cert[[:space:]]*=/{v=$2} END{gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); print v}' "$f" 2>/dev/null || true)
+    if [[ -z "$certp" || ! -f "$certp" ]]; then
+      warn "  renewal $name: cert-файл не найден — webroot-миграция пропущена"
+      continue
+    fi
+    sans=$(openssl x509 -noout -ext subjectAltName -in "$certp" 2>/dev/null \
+           | grep -oE 'DNS:[^,]+' | sed 's/DNS://g' | tr -d ' ' | tr '\n' ' ')
+    sans="${sans% }"
+    if [[ -z "$sans" ]]; then
+      warn "  renewal $name: SAN пуст — webroot-миграция пропущена"
+      continue
+    fi
+    [[ -n "$bak" ]] || bak="/root/stack-backups/renewal-pre-webroot-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bak" 2>/dev/null || true
+    cp -a "$f" "$bak/$name.conf" 2>/dev/null || true
+    awk '
+      /^\[\[webroot_map\]\]/ { inmap=1; next }
+      inmap && /^\[/ { inmap=0 }
+      inmap { next }
+      /^authenticator[[:space:]]*=/ {
+        print "authenticator = webroot"
+        print "webroot_path = /var/www/html,"
+        next
+      }
+      { print }
+    ' "$f" > "$f.new" 2>/dev/null || { rm -f "$f.new"; continue; }
+    read -r -a sans_arr <<< "$sans"
+    {
+      echo "[[webroot_map]]"
+      for d in "${sans_arr[@]}"; do printf '%s = /var/www/html\n' "$d"; done
+    } >> "$f.new"
+    mv -f "$f.new" "$f"
+    n=$((n+1))
+    log "  renewal $name: standalone → webroot (бэкап: $bak/$name.conf)"
+  done
+  (( n > 0 )) && log "Renewal-конфиги переведены на webroot: $n шт."
+  return 0
+}
+
+# Продление: dry — «dry» для --dry-run, иначе обычный renew.
+# Открывает :80 в UFW на время ACME и закрывает обратно.
+certs_renew_run() {
+  local dry="${1:-}"
+  local -a cargs=(renew --non-interactive)
+  [[ "$dry" == "dry" ]] && cargs+=(--dry-run)
+  cert_renewal_hooks_install
+  cert_renewal_webroot_migrate
+  mkdir -p /var/www/html/.well-known/acme-challenge 2>/dev/null || true
+  chmod 755 /var/www/html /var/www/html/.well-known /var/www/html/.well-known/acme-challenge 2>/dev/null || true
+  chown -R www-data:www-data /var/www/html/.well-known 2>/dev/null || true
+  # webroot отдаёт nginx на :80 — если он не запущен, продление не пройдёт
+  if ! systemctl is-active --quiet nginx 2>/dev/null; then
+    log "nginx не запущен — запускаю для webroot-проверки ACME"
+    systemctl start nginx 2>/dev/null || true
+  fi
+  local ufw_open=false
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ! ufw status 2>/dev/null | grep -qE "^80/tcp[[:space:]]+ALLOW"; then
+      ufw allow 80/tcp comment "acme-temp" >/dev/null 2>&1 || true
+      ufw_open=true
+      log "UFW: 80/tcp временно открыт для ACME"
+    fi
+  fi
+  local out="" rc=0
+  out=$(certbot "${cargs[@]}" 2>&1) || rc=$?
+  echo "$out" | tail -n 40 | sed 's/^/  /'
+  if [[ "$ufw_open" == true ]]; then
+    ufw delete allow 80/tcp >/dev/null 2>&1 || true
+    log "UFW: 80/tcp закрыт обратно"
+  fi
+  if [[ $rc -eq 0 ]]; then
+    log "OK: certbot ${cargs[*]}"
+  else
+    err "certbot ${cargs[*]} завершился с ошибкой (код $rc) — смотри вывод выше"
+  fi
+  return $rc
 }
 
 # =====================================================================

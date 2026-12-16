@@ -201,6 +201,72 @@ tls_decoy_ensure_existing() {   # <id> <domain>
 #        TLS поле SNI пустое — панель на заполненное ругается.
 # CDN-инбаунды hosts ведёт hosts_cdn_upsert (адрес/SNI = CDN, security=tls).
 # Учёт владения hosts: sm_hosts_owned — реестр строк, созданных скриптом.
+#
+# LucX multi-node: инбаунды, привязанные к узлу (другая панель), лежат в
+# локальной БД с node_id>0 / origin_node_guid<>''. Их hosts принадлежат узлу
+# (мастер «усыновляет» их из панели узла) — скрипт НЕ должен их удалять или
+# переписывать. У старого 3x-ui таких колонок нет — тогда условия пустые.
+_xui_node_cols_cached() {
+  if [[ "${_XUI_NODE_COLS_INIT:-0}" != "1" && -n "${XUI_DB:-}" && -f "$XUI_DB" ]]; then
+    _XUI_NODE_COLS_INIT=1
+    _XUI_NODE_COLS=""
+    local _c
+    _c=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "PRAGMA table_info(inbounds);" 2>/dev/null | awk -F'|' '{print $2}')
+    grep -qx node_id <<<"$_c" && _XUI_NODE_COLS="node_id"
+    grep -qx origin_node_guid <<<"$_c" && _XUI_NODE_COLS="${_XUI_NODE_COLS:+$_XUI_NODE_COLS }origin_node_guid"
+  fi
+  printf '%s' "${_XUI_NODE_COLS:-}"
+}
+
+# SQL-предикат «inbounds.<alias> — локальный инбаунд (не узел)».
+xui_local_inbound_sql() {   # [alias]
+  local p=""
+  [[ -n "${1:-}" ]] && p="${1}."
+  local cols parts=""
+  cols=$(_xui_node_cols_cached)
+  [[ "$cols" == *node_id* ]] && parts="COALESCE(${p}node_id,0)=0"
+  [[ "$cols" == *origin_node_guid* ]] && parts="${parts:+$parts AND }COALESCE(${p}origin_node_guid,'')=''"
+  if [[ -n "$parts" ]]; then printf '(%s)' "$parts"; else printf '1'; fi
+}
+
+# SQL-предикат «строка hosts не привязана к узлам» (node_guids пуст).
+_xui_host_ng_guard() {   # [alias]
+  local p=""
+  [[ -n "${1:-}" ]] && p="${1}."
+  if [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]]; then
+    if [[ -z "${_XUI_HOST_NG_INIT:-}" ]]; then
+      _XUI_HOST_NG_INIT=1
+      local _c
+      _c=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "PRAGMA table_info(hosts);" 2>/dev/null | awk -F'|' '{print $2}' | tr '\n' ' ')
+      if grep -qw node_guids <<<"$_c"; then _XUI_HOST_NG=1; else _XUI_HOST_NG=0; fi
+    fi
+    if [[ "${_XUI_HOST_NG:-0}" == "1" ]]; then
+      printf "(%snode_guids IS NULL OR TRIM(COALESCE(%snode_guids,'')) IN ('','[]'))" "$p" "$p"
+      return 0
+    fi
+  fi
+  printf '1'
+}
+
+# SQL-предикат «строка hosts принадлежит локальному инбаунду (не узлу)».
+xui_local_host_row_sql() {
+  printf 'EXISTS (SELECT 1 FROM inbounds i WHERE i.id=hosts.inbound_id AND %s)' "$(xui_local_inbound_sql i)"
+}
+
+# 0 — инбаунд принадлежит узлу (node_id>0 / origin_node_guid задан).
+xui_inbound_is_node() {   # <id>
+  local id="$1" cols parts=""
+  [[ "$id" =~ ^[0-9]+$ ]] || return 1
+  [[ -z "${XUI_DB:-}" || ! -f "$XUI_DB" ]] && return 1
+  cols=$(_xui_node_cols_cached)
+  [[ -z "$cols" ]] && return 1
+  [[ "$cols" == *node_id* ]] && parts="COALESCE(node_id,0)<>0"
+  [[ "$cols" == *origin_node_guid* ]] && parts="${parts:+$parts OR }COALESCE(origin_node_guid,'')<>''"
+  local r
+  r=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT 1 FROM inbounds WHERE id=$id AND ($parts) LIMIT 1;" 2>/dev/null | tr -d '[:space:]')
+  [[ "$r" == "1" ]]
+}
+
 hosts_ownership_ensure() {
   [[ -n "$XUI_DB" && -f "$XUI_DB" ]] || return 1
   sqlite3 -cmd ".timeout 3000" "$XUI_DB" "CREATE TABLE IF NOT EXISTS sm_hosts_owned (inbound_id INTEGER NOT NULL, port INTEGER NOT NULL, address TEXT NOT NULL, sni TEXT NOT NULL DEFAULT '', PRIMARY KEY(inbound_id,port,address,sni));" 2>/dev/null
@@ -208,7 +274,10 @@ hosts_ownership_ensure() {
 hosts_owned_delete() {
   local id="$1" port="${2:-443}"
   hosts_ownership_ensure || return 0
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=$port AND EXISTS (SELECT 1 FROM sm_hosts_owned o WHERE o.inbound_id=hosts.inbound_id AND o.port=hosts.port AND o.address=COALESCE(hosts.address,'') AND o.sni=COALESCE(hosts.sni,'')); DELETE FROM sm_hosts_owned WHERE inbound_id=$id AND port=$port;" 2>/dev/null || true
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=$port AND $_lh AND $_lng AND EXISTS (SELECT 1 FROM sm_hosts_owned o WHERE o.inbound_id=hosts.inbound_id AND o.port=hosts.port AND o.address=COALESCE(hosts.address,'') AND o.sni=COALESCE(hosts.sni,'')); DELETE FROM sm_hosts_owned WHERE inbound_id=$id AND port=$port;" 2>/dev/null || true
 }
 hosts_group_pick() {   # <address> → group_id самой большой группы-хоста | ''
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
@@ -221,6 +290,9 @@ hosts_upsert() {   # <inbound_id> <address> [sni]
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
   local id="$1" dom="$2" sni="${3:-}"
   [[ -z "$id" || -z "$dom" || "$dom" == "null" ]] && return 0
+  # Инбаунд узла (другая панель) — его hosts ведёт панель узла/мастер,
+  # скрипт их не переписывает и не удаляет.
+  xui_inbound_is_node "$id" && return 0
   local has_hosts
   has_hosts=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='hosts';" 2>/dev/null || true)
   [[ -z "$has_hosts" ]] && return 0
@@ -275,8 +347,10 @@ hosts_upsert() {   # <inbound_id> <address> [sni]
   fi
   panel_journal_capture_row hosts "$id"   # снимок строки для отката (п.2/п.3)
   hosts_owned_delete "$id" 443
-  # Ровно одна строка на инбаунд: прежние (в т.ч. вне группы) заменяем
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+  # Ровно одна строка на инбаунд: прежние (в т.ч. вне группы) заменяем.
+  # Строки, привязанные к узлам (node_guids), не трогаем — они не наши.
+  local _lng; _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lng;" 2>/dev/null || true
   local fields="inbound_id,address,port" vals="$id,'$_dqm',443"
   grep -qw group_id    <<<"$cols" && [[ -n "$gid" ]] && { fields+=",group_id";    vals+=",'$_gqm'"; }
   grep -qw remark      <<<"$cols" && { fields+=",remark";      vals+=",'$(printf '%s' "$remark" | sed "s/'/''/g")'"; }
@@ -311,7 +385,8 @@ hosts_repair_stack() {
     return 0
   fi
   cdn_profiles_load || true
-  local id proto n=0
+  local id proto n=0 _node_guard
+  _node_guard=$(xui_local_inbound_sql)
   while IFS='|' read -r id proto; do
     [[ -z "$id" || -z "$proto" ]] && continue
     is_udp_proto "$proto" && continue                            # UDP/hysteria
@@ -319,7 +394,7 @@ hosts_repair_stack() {
     [[ " ${CDN_PROFILE_IDS[*]:-} " == *" $id "* ]] && continue   # CDN — отдельно
     hosts_upsert "$id" "$pd" || true
     n=$((n+1))
-  done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id,protocol FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
+  done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id,protocol FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
   (( n > 0 )) && log "  hosts: проверено инбаундов: $n (общая группа «один хост», CDN исключён)"
   return 0
 }
@@ -385,6 +460,8 @@ hosts_cdn_upsert() {   # <inbound_id> <cdn_domain> [proto]
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
   local id="$1" cdn="$2" proto="${3:-}"
   [[ -z "$id" || -z "$cdn" ]] && return 0
+  # hosts узла (другая панель) не трогаем
+  xui_inbound_is_node "$id" && return 0
   # защита БД вернула бы прежнюю строку hosts из тени — на время перезаписи off
   db_protect_suspend
   local has_hosts
@@ -396,8 +473,9 @@ hosts_cdn_upsert() {   # <inbound_id> <cdn_domain> [proto]
   # Для одного inbound должна существовать ровно одна строка hosts: CDN
   # заменяет прежнюю обычную/SNI-запись, иначе панель выдаёт две ссылки.
   # Удаляем только строки этого inbound на 443, чужие inbounds не трогаем.
+  local _lng; _lng=$(_xui_host_ng_guard)
   sqlite3 -cmd ".timeout 3000" "$XUI_DB" \
-    "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+    "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lng;" 2>/dev/null || true
   hosts_owned_delete "$id" 443
   # В разных версиях панели hosts имеет обязательные NOT NULL-поля. Сначала
   # заполняем минимальную совместимую строку, затем добавляем опциональные.

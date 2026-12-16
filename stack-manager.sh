@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-STACK_MANAGER_VERSION="1.0.44"
+STACK_MANAGER_VERSION="1.0.45"
 # =====================================================================
 # stack-manager.sh — управление SNI-стеком (3x-ui/LucX + AdGuard)
 #   - Установка AdGuard Home (если не установлен)
@@ -817,14 +817,17 @@ sni_stale_purge_quiet() {
     [[ -n "$row" ]] && dead+=("$row")
   done < <(sni_stale_list)
   [[ ${#dead[@]} -eq 0 ]] && return 0
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
   for row in "${dead[@]}"; do
     IFS='|' read -r dom be iid <<<"$row"
     sni_map_remove "$dom"
     [[ -n "$be" && "$be" != "panel_backend" ]] && sni_upstream_remove "$be"
     unset "SNI_USED[$dom]" 2>/dev/null || true
     stack_del_decoy "$dom"
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom';" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom' AND $_lh AND $_lng;" 2>/dev/null || true
     log "Авто-чистка SNI: \"$dom\" → $be (инбаунда #$iid больше нет — удалён в панели)"
   done
   nginx_reload || true
@@ -2161,8 +2164,11 @@ xui_cert_menu_helper() {
   local f
   for f in /etc/nginx/sites-enabled/*.conf /etc/nginx/streams-enabled/*.conf /etc/nginx/sites-enabled/default; do
     [[ -f "$f" ]] || continue
-    if grep -qE '^[[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80[[:space:]]*;' "$f"; then
-      sed -i -E 's/^([[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80[[:space:]]*;)/#ACME80 \1/' "$f"
+    # флаги после порта (default_server, http2 и т.п.) обязательны к учёту:
+    # без них `listen 80 default_server;` не комментировался и acme.sh получал
+    # «порт 80 занят» от nginx, который так и оставался на :80
+    if grep -qE '^[[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80([[:space:]]+[^;]*)?;' "$f"; then
+      sed -i -E 's/^([[:space:]]*listen[[:space:]]+([^[:space:]]+:)?80([[:space:]]+[^;]*)?;)/#ACME80 \1/' "$f"
       touched+=("$f")
     fi
   done
@@ -2181,6 +2187,12 @@ xui_cert_menu_helper() {
     fi
   else
     log ":80 в nginx-конфигах не найден — освобождать нечего"
+  fi
+  # контрольный факт: порт должен быть реально свободен, иначе acme.sh/панель
+  # снова скажут «порт 80 занят» (несовпадение формата listen уже ловилось)
+  if ss -tlnH "sport = :80" 2>/dev/null | grep -q .; then
+    warn ":80 всё ещё слушается: $(ss -tlnp 2>/dev/null | grep ':80 ' | awk '{print $NF}' | head -1)"
+    warn "  проверь /etc/nginx (listen 80 с флагами) или сторонний сервис на :80"
   fi
 
   # 2) UFW: открыть 80 (ACME стучится извне)
@@ -5143,6 +5155,10 @@ $(certbot certonly --standalone --non-interactive --agree-tos \
 
   if [[ -f "$ldir/fullchain.pem" && -f "$ldir/privkey.pem" ]]; then
     log "Линия «$line» готова: $ldir"
+    # если выпуск прошёл standalone-фолбэком — переводим renewal на webroot,
+    # чтобы таймер certbot не спотыкался о занятый nginx'ом :80
+    cert_renewal_hooks_install 2>/dev/null || true
+    cert_renewal_webroot_migrate 2>/dev/null || true
     return 0
   fi
   err "Линия «$line» НЕ выпущена:"
@@ -5749,6 +5765,138 @@ $(certbot certonly --standalone --non-interactive --agree-tos --keep-until-expir
   mline=$(cert_mirror_to_certroot "$dir" "$d" 2>/dev/null || true)
   [[ -n "$mline" ]] && log "  OK (live: /etc/letsencrypt/live/$d/)" || log "  OK"
   return 0
+}
+
+# =====================================================================
+# БЕЗОПАСНОЕ ПРОДЛЕНИЕ (renew) ВСЕХ СЕРТИФИКАТОВ
+# =====================================================================
+# Проблема: линии, выпущенные standalone (старый x-ui / фолбэк certbot),
+# при продлении пытаются занять :80, а там всегда nginx → «Could not bind
+# TCP port 80 ... already in use» и все renew падают (в т.ч. по таймеру).
+# Решение: перевести renewal-конфиг на webroot (/var/www/html отдаёт
+# стандартный :80-блок stack.conf) + pre/post-хуки, временно открывающие
+# :80 в UFW (наружу 80 закрыт по принципу стека).
+cert_renewal_hooks_install() {
+  [[ -d /etc/letsencrypt ]] || return 0
+  local pre=/etc/letsencrypt/renewal-hooks/pre/stack-acme-ufw-open.sh
+  local post=/etc/letsencrypt/renewal-hooks/post/stack-acme-ufw-close.sh
+  mkdir -p "$(dirname "$pre")" "$(dirname "$post")" 2>/dev/null || true
+  if [[ ! -f "$pre" ]]; then
+    cat > "$pre" <<'UFWPRE'
+#!/usr/bin/env bash
+# stack-manager: на время ACME HTTP-01 временно открыть :80 в UFW
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if ! ufw status 2>/dev/null | grep -qE "^80/tcp[[:space:]]+ALLOW"; then
+    ufw allow 80/tcp comment "acme-temp" >/dev/null 2>&1 || true
+    : > /run/stack-acme-ufw-temp 2>/dev/null || true
+  fi
+fi
+exit 0
+UFWPRE
+    chmod +x "$pre" 2>/dev/null || true
+  fi
+  if [[ ! -f "$post" ]]; then
+    cat > "$post" <<'UFWPOST'
+#!/usr/bin/env bash
+# stack-manager: закрыть :80, открытый pre-хуком stack-acme-ufw-open.sh
+if [ -f /run/stack-acme-ufw-temp ]; then
+  ufw delete allow 80/tcp >/dev/null 2>&1 || true
+  rm -f /run/stack-acme-ufw-temp 2>/dev/null || true
+fi
+exit 0
+UFWPOST
+    chmod +x "$post" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Перевод standalone-линий на webroot (idempotent, с бэкапом renewal-конфигов)
+cert_renewal_webroot_migrate() {
+  local rdir=/etc/letsencrypt/renewal
+  [[ -d "$rdir" ]] || return 0
+  local f auth name certp sans d n=0 bak=""
+  local -a sans_arr=()
+  for f in "$rdir"/*.conf; do
+    [[ -f "$f" ]] || continue
+    auth=$(awk -F= '/^authenticator[[:space:]]*=/{v=$2} END{gsub(/[[:space:]]/,"",v); print v}' "$f" 2>/dev/null || true)
+    [[ "$auth" == "standalone" ]] || continue
+    name=$(basename "$f" .conf)
+    certp=$(awk -F= '/^cert[[:space:]]*=/{v=$2} END{gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); print v}' "$f" 2>/dev/null || true)
+    if [[ -z "$certp" || ! -f "$certp" ]]; then
+      warn "  renewal $name: cert-файл не найден — webroot-миграция пропущена"
+      continue
+    fi
+    sans=$(openssl x509 -noout -ext subjectAltName -in "$certp" 2>/dev/null \
+           | grep -oE 'DNS:[^,]+' | sed 's/DNS://g' | tr -d ' ' | tr '\n' ' ')
+    sans="${sans% }"
+    if [[ -z "$sans" ]]; then
+      warn "  renewal $name: SAN пуст — webroot-миграция пропущена"
+      continue
+    fi
+    [[ -n "$bak" ]] || bak="/root/stack-backups/renewal-pre-webroot-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bak" 2>/dev/null || true
+    cp -a "$f" "$bak/$name.conf" 2>/dev/null || true
+    awk '
+      /^\[\[webroot_map\]\]/ { inmap=1; next }
+      inmap && /^\[/ { inmap=0 }
+      inmap { next }
+      /^authenticator[[:space:]]*=/ {
+        print "authenticator = webroot"
+        print "webroot_path = /var/www/html,"
+        next
+      }
+      { print }
+    ' "$f" > "$f.new" 2>/dev/null || { rm -f "$f.new"; continue; }
+    read -r -a sans_arr <<< "$sans"
+    {
+      echo "[[webroot_map]]"
+      for d in "${sans_arr[@]}"; do printf '%s = /var/www/html\n' "$d"; done
+    } >> "$f.new"
+    mv -f "$f.new" "$f"
+    n=$((n+1))
+    log "  renewal $name: standalone → webroot (бэкап: $bak/$name.conf)"
+  done
+  (( n > 0 )) && log "Renewal-конфиги переведены на webroot: $n шт."
+  return 0
+}
+
+# Продление: dry — «dry» для --dry-run, иначе обычный renew.
+# Открывает :80 в UFW на время ACME и закрывает обратно.
+certs_renew_run() {
+  local dry="${1:-}"
+  local -a cargs=(renew --non-interactive)
+  [[ "$dry" == "dry" ]] && cargs+=(--dry-run)
+  cert_renewal_hooks_install
+  cert_renewal_webroot_migrate
+  mkdir -p /var/www/html/.well-known/acme-challenge 2>/dev/null || true
+  chmod 755 /var/www/html /var/www/html/.well-known /var/www/html/.well-known/acme-challenge 2>/dev/null || true
+  chown -R www-data:www-data /var/www/html/.well-known 2>/dev/null || true
+  # webroot отдаёт nginx на :80 — если он не запущен, продление не пройдёт
+  if ! systemctl is-active --quiet nginx 2>/dev/null; then
+    log "nginx не запущен — запускаю для webroot-проверки ACME"
+    systemctl start nginx 2>/dev/null || true
+  fi
+  local ufw_open=false
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ! ufw status 2>/dev/null | grep -qE "^80/tcp[[:space:]]+ALLOW"; then
+      ufw allow 80/tcp comment "acme-temp" >/dev/null 2>&1 || true
+      ufw_open=true
+      log "UFW: 80/tcp временно открыт для ACME"
+    fi
+  fi
+  local out="" rc=0
+  out=$(certbot "${cargs[@]}" 2>&1) || rc=$?
+  echo "$out" | tail -n 40 | sed 's/^/  /'
+  if [[ "$ufw_open" == true ]]; then
+    ufw delete allow 80/tcp >/dev/null 2>&1 || true
+    log "UFW: 80/tcp закрыт обратно"
+  fi
+  if [[ $rc -eq 0 ]]; then
+    log "OK: certbot ${cargs[*]}"
+  else
+    err "certbot ${cargs[*]} завершился с ошибкой (код $rc) — смотри вывод выше"
+  fi
+  return $rc
 }
 
 # =====================================================================
@@ -7660,6 +7808,72 @@ tls_decoy_ensure_existing() {   # <id> <domain>
 #        TLS поле SNI пустое — панель на заполненное ругается.
 # CDN-инбаунды hosts ведёт hosts_cdn_upsert (адрес/SNI = CDN, security=tls).
 # Учёт владения hosts: sm_hosts_owned — реестр строк, созданных скриптом.
+#
+# LucX multi-node: инбаунды, привязанные к узлу (другая панель), лежат в
+# локальной БД с node_id>0 / origin_node_guid<>''. Их hosts принадлежат узлу
+# (мастер «усыновляет» их из панели узла) — скрипт НЕ должен их удалять или
+# переписывать. У старого 3x-ui таких колонок нет — тогда условия пустые.
+_xui_node_cols_cached() {
+  if [[ "${_XUI_NODE_COLS_INIT:-0}" != "1" && -n "${XUI_DB:-}" && -f "$XUI_DB" ]]; then
+    _XUI_NODE_COLS_INIT=1
+    _XUI_NODE_COLS=""
+    local _c
+    _c=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "PRAGMA table_info(inbounds);" 2>/dev/null | awk -F'|' '{print $2}')
+    grep -qx node_id <<<"$_c" && _XUI_NODE_COLS="node_id"
+    grep -qx origin_node_guid <<<"$_c" && _XUI_NODE_COLS="${_XUI_NODE_COLS:+$_XUI_NODE_COLS }origin_node_guid"
+  fi
+  printf '%s' "${_XUI_NODE_COLS:-}"
+}
+
+# SQL-предикат «inbounds.<alias> — локальный инбаунд (не узел)».
+xui_local_inbound_sql() {   # [alias]
+  local p=""
+  [[ -n "${1:-}" ]] && p="${1}."
+  local cols parts=""
+  cols=$(_xui_node_cols_cached)
+  [[ "$cols" == *node_id* ]] && parts="COALESCE(${p}node_id,0)=0"
+  [[ "$cols" == *origin_node_guid* ]] && parts="${parts:+$parts AND }COALESCE(${p}origin_node_guid,'')=''"
+  if [[ -n "$parts" ]]; then printf '(%s)' "$parts"; else printf '1'; fi
+}
+
+# SQL-предикат «строка hosts не привязана к узлам» (node_guids пуст).
+_xui_host_ng_guard() {   # [alias]
+  local p=""
+  [[ -n "${1:-}" ]] && p="${1}."
+  if [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]]; then
+    if [[ -z "${_XUI_HOST_NG_INIT:-}" ]]; then
+      _XUI_HOST_NG_INIT=1
+      local _c
+      _c=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "PRAGMA table_info(hosts);" 2>/dev/null | awk -F'|' '{print $2}' | tr '\n' ' ')
+      if grep -qw node_guids <<<"$_c"; then _XUI_HOST_NG=1; else _XUI_HOST_NG=0; fi
+    fi
+    if [[ "${_XUI_HOST_NG:-0}" == "1" ]]; then
+      printf "(%snode_guids IS NULL OR TRIM(COALESCE(%snode_guids,'')) IN ('','[]'))" "$p" "$p"
+      return 0
+    fi
+  fi
+  printf '1'
+}
+
+# SQL-предикат «строка hosts принадлежит локальному инбаунду (не узлу)».
+xui_local_host_row_sql() {
+  printf 'EXISTS (SELECT 1 FROM inbounds i WHERE i.id=hosts.inbound_id AND %s)' "$(xui_local_inbound_sql i)"
+}
+
+# 0 — инбаунд принадлежит узлу (node_id>0 / origin_node_guid задан).
+xui_inbound_is_node() {   # <id>
+  local id="$1" cols parts=""
+  [[ "$id" =~ ^[0-9]+$ ]] || return 1
+  [[ -z "${XUI_DB:-}" || ! -f "$XUI_DB" ]] && return 1
+  cols=$(_xui_node_cols_cached)
+  [[ -z "$cols" ]] && return 1
+  [[ "$cols" == *node_id* ]] && parts="COALESCE(node_id,0)<>0"
+  [[ "$cols" == *origin_node_guid* ]] && parts="${parts:+$parts OR }COALESCE(origin_node_guid,'')<>''"
+  local r
+  r=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT 1 FROM inbounds WHERE id=$id AND ($parts) LIMIT 1;" 2>/dev/null | tr -d '[:space:]')
+  [[ "$r" == "1" ]]
+}
+
 hosts_ownership_ensure() {
   [[ -n "$XUI_DB" && -f "$XUI_DB" ]] || return 1
   sqlite3 -cmd ".timeout 3000" "$XUI_DB" "CREATE TABLE IF NOT EXISTS sm_hosts_owned (inbound_id INTEGER NOT NULL, port INTEGER NOT NULL, address TEXT NOT NULL, sni TEXT NOT NULL DEFAULT '', PRIMARY KEY(inbound_id,port,address,sni));" 2>/dev/null
@@ -7667,7 +7881,10 @@ hosts_ownership_ensure() {
 hosts_owned_delete() {
   local id="$1" port="${2:-443}"
   hosts_ownership_ensure || return 0
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=$port AND EXISTS (SELECT 1 FROM sm_hosts_owned o WHERE o.inbound_id=hosts.inbound_id AND o.port=hosts.port AND o.address=COALESCE(hosts.address,'') AND o.sni=COALESCE(hosts.sni,'')); DELETE FROM sm_hosts_owned WHERE inbound_id=$id AND port=$port;" 2>/dev/null || true
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=$port AND $_lh AND $_lng AND EXISTS (SELECT 1 FROM sm_hosts_owned o WHERE o.inbound_id=hosts.inbound_id AND o.port=hosts.port AND o.address=COALESCE(hosts.address,'') AND o.sni=COALESCE(hosts.sni,'')); DELETE FROM sm_hosts_owned WHERE inbound_id=$id AND port=$port;" 2>/dev/null || true
 }
 hosts_group_pick() {   # <address> → group_id самой большой группы-хоста | ''
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
@@ -7680,6 +7897,9 @@ hosts_upsert() {   # <inbound_id> <address> [sni]
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
   local id="$1" dom="$2" sni="${3:-}"
   [[ -z "$id" || -z "$dom" || "$dom" == "null" ]] && return 0
+  # Инбаунд узла (другая панель) — его hosts ведёт панель узла/мастер,
+  # скрипт их не переписывает и не удаляет.
+  xui_inbound_is_node "$id" && return 0
   local has_hosts
   has_hosts=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='hosts';" 2>/dev/null || true)
   [[ -z "$has_hosts" ]] && return 0
@@ -7734,8 +7954,10 @@ hosts_upsert() {   # <inbound_id> <address> [sni]
   fi
   panel_journal_capture_row hosts "$id"   # снимок строки для отката (п.2/п.3)
   hosts_owned_delete "$id" 443
-  # Ровно одна строка на инбаунд: прежние (в т.ч. вне группы) заменяем
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+  # Ровно одна строка на инбаунд: прежние (в т.ч. вне группы) заменяем.
+  # Строки, привязанные к узлам (node_guids), не трогаем — они не наши.
+  local _lng; _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lng;" 2>/dev/null || true
   local fields="inbound_id,address,port" vals="$id,'$_dqm',443"
   grep -qw group_id    <<<"$cols" && [[ -n "$gid" ]] && { fields+=",group_id";    vals+=",'$_gqm'"; }
   grep -qw remark      <<<"$cols" && { fields+=",remark";      vals+=",'$(printf '%s' "$remark" | sed "s/'/''/g")'"; }
@@ -7770,7 +7992,8 @@ hosts_repair_stack() {
     return 0
   fi
   cdn_profiles_load || true
-  local id proto n=0
+  local id proto n=0 _node_guard
+  _node_guard=$(xui_local_inbound_sql)
   while IFS='|' read -r id proto; do
     [[ -z "$id" || -z "$proto" ]] && continue
     is_udp_proto "$proto" && continue                            # UDP/hysteria
@@ -7778,7 +8001,7 @@ hosts_repair_stack() {
     [[ " ${CDN_PROFILE_IDS[*]:-} " == *" $id "* ]] && continue   # CDN — отдельно
     hosts_upsert "$id" "$pd" || true
     n=$((n+1))
-  done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id,protocol FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
+  done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id,protocol FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
   (( n > 0 )) && log "  hosts: проверено инбаундов: $n (общая группа «один хост», CDN исключён)"
   return 0
 }
@@ -7844,6 +8067,8 @@ hosts_cdn_upsert() {   # <inbound_id> <cdn_domain> [proto]
   [[ -z "$XUI_DB" || ! -f "$XUI_DB" ]] && return 0
   local id="$1" cdn="$2" proto="${3:-}"
   [[ -z "$id" || -z "$cdn" ]] && return 0
+  # hosts узла (другая панель) не трогаем
+  xui_inbound_is_node "$id" && return 0
   # защита БД вернула бы прежнюю строку hosts из тени — на время перезаписи off
   db_protect_suspend
   local has_hosts
@@ -7855,8 +8080,9 @@ hosts_cdn_upsert() {   # <inbound_id> <cdn_domain> [proto]
   # Для одного inbound должна существовать ровно одна строка hosts: CDN
   # заменяет прежнюю обычную/SNI-запись, иначе панель выдаёт две ссылки.
   # Удаляем только строки этого inbound на 443, чужие inbounds не трогаем.
+  local _lng; _lng=$(_xui_host_ng_guard)
   sqlite3 -cmd ".timeout 3000" "$XUI_DB" \
-    "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+    "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lng;" 2>/dev/null || true
   hosts_owned_delete "$id" 443
   # В разных версиях панели hosts имеет обязательные NOT NULL-поля. Сначала
   # заполняем минимальную совместимую строку, затем добавляем опциональные.
@@ -8881,7 +9107,10 @@ cdn_disable_for_inbound() {   # <id>
   if [[ ! -s "$CDN_PROFILES" ]]; then
     sed -i "/^upstream cdn_frontend /d" "$SNI_CONF" 2>/dev/null || true
   fi
-  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443;" 2>/dev/null || true
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$id AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
   hosts_owned_delete "$id" 443
   nginx_reload || true
   audit "cdn:removed inbound=$id origin=$origin cdn=$cdn"
@@ -9507,12 +9736,15 @@ initial_setup() {
 
   declare -A INB_PROTO INB_PORT INB_STREAM
   local -a INB_IDS=()
-  local id proto port stream
+  local id proto port stream _node_guard
+  _node_guard=$(xui_local_inbound_sql)
+  # Инбаунды узлов (другая панель, LucX multi-node) локально не исполняются:
+  # их nginx-маршруты/decoy/hosts/порт/SNI ведёт панель узла — пропускаем.
   while IFS='|' read -r id proto port stream; do
     [[ -z "$id" ]] && continue
     INB_IDS+=("$id")
     INB_PROTO[$id]="$proto"; INB_PORT[$id]="$port"; INB_STREAM[$id]="$stream"
-  done < <(sqlite3 "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
+  done < <(sqlite3 "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
 
   declare -A DOMAIN HIDE TLS_PORT DECOY_TPL REALITY_EXT_TARGET_BYID
   for id in "${INB_IDS[@]}"; do
@@ -10661,7 +10893,8 @@ add_inbound() {
   [[ -z "$panel_domain" ]] && ask panel_domain "Домен панели" "panel.example.com" '^[a-zA-Z0-9.-]+$'
 
   if [[ "$mode" == "1" ]]; then
-    local id proto port stream count=0
+    local id proto port stream count=0 _node_guard
+    _node_guard=$(xui_local_inbound_sql)
     while IFS='|' read -r id proto port stream; do
       [[ -z "$id" || -z "$proto" ]] && continue
       is_udp_proto "$proto" && continue
@@ -10682,10 +10915,13 @@ add_inbound() {
         [[ "$do_it" == true ]] && configure_sni_for_inbound "$id" "$proto" "$port" "$panel_domain"
       fi
       count=$((count+1))
-    done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
-    # hosts-строки, ссылающиеся на несуществующие/выключенные инбаунды, — мусор
-    # (например, от старого vless с неверной конечной точкой). Чистим.
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id NOT IN (SELECT id FROM inbounds WHERE enable=1);" 2>/dev/null || true
+    done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
+    # hosts-строки локальных инбаундов, ссылающиеся на несуществующие/выключенные, — мусор.
+    # hosts узлов (другая панель) НЕ трогаем: они принадлежат узлу.
+    local _lh _lng
+    _lh=$(xui_local_host_row_sql)
+    _lng=$(_xui_host_ng_guard)
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id NOT IN (SELECT id FROM inbounds WHERE enable=1) AND $_lh AND $_lng;" 2>/dev/null || true
     log "Проверено: $count"
     sni_cleanup_stale   # убрать SNI-записи, не занятые инбаундами
     return 0
@@ -10696,6 +10932,10 @@ add_inbound() {
   local proto="" port=""
   while IFS='|' read -r p po; do proto="$p"; port="$po"; done < <(sqlite3 "$XUI_DB" "SELECT protocol, port FROM inbounds WHERE id=$id AND enable=1;" 2>/dev/null || true)
   [[ -z "$proto" ]] && { err "Инбаунд #$id не найден"; return 1; }
+  if xui_inbound_is_node "$id"; then
+    err "Инбаунд #$id привязан к узлу (другая панель) — его hosts/SNI управляются на узле, здесь не трогаю"
+    return 1
+  fi
   configure_sni_for_inbound "$id" "$proto" "$port" "$panel_domain"
 }
 
@@ -10740,6 +10980,10 @@ remove_inbound() {
   local exists
   exists=$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM inbounds WHERE id=$id;" 2>/dev/null || echo 0)
   [[ "$exists" == "0" && -z "$dom" ]] && { err "Инбаунд #$id не найден ни в SNI, ни в панели"; return 1; }
+  if [[ "$exists" != "0" ]] && xui_inbound_is_node "$id"; then
+    err "Инбаунд #$id привязан к узлу (другая панель) — его hosts/SNI управляются на узле, здесь не удаляю"
+    return 1
+  fi
 
   # защита: домен панели удалять нельзя
   if [[ "$be" == "panel_backend" ]]; then
@@ -10823,7 +11067,10 @@ remove_inbound() {
     unset "SNI_USED[$dom]" 2>/dev/null || true
     stack_del_decoy "$dom"   # decoy-блок в stack.conf
     local _qd; _qd=$(sql_escape "$dom")
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$_qd' OR (inbound_id=$id AND port=443 AND (COALESCE(sni,'')='' OR sni='$_qd'));" 2>/dev/null || true
+    local _lh _lng
+    _lh=$(xui_local_host_row_sql)
+    _lng=$(_xui_host_ng_guard)
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE (sni='$_qd' AND $_lh AND $_lng) OR (inbound_id=$id AND port=443 AND (COALESCE(sni,'')='' OR sni='$_qd') AND $_lng);" 2>/dev/null || true
     log "SNI-привязка снята: $dom → #$id"
   fi
 
@@ -10976,14 +11223,19 @@ sni_cleanup_stale() {
     dead_map+=("$pdom|panel_backend|")
   done < <(grep -E "$_pre" "$SNI_CONF" 2>/dev/null | awk '{print $1}' || true)
 
-  # 3) hosts-записи (порт 443 = «SNI включён») у инбаундов, которых нет в SNI
+  # 3) hosts-записи (порт 443 = «SNI включён») у инбаундов, которых нет в SNI.
+  # Только ЛОКАЛЬНЫЕ инбаунды и только строки без привязки к узлам (node_guids
+  # пуст): hosts узлов (другая панель) не являются нашим SNI-флагом — их нельзя
+  # удалять, даже если локального маршрута inb_N нет.
   cdn_profiles_load
+  local _host_guard
+  _host_guard=$(xui_local_inbound_sql i)
   while IFS='|' read -r iid dom; do
     [[ -z "$iid" ]] && continue
     # CDN-инбаунд: его hosts (sni=CDN-домен) живёт через cdn_frontend, не inb_N
     [[ " ${CDN_PROFILE_IDS[*]:-} " == *" $iid "* ]] && continue
     grep -qE "^[[:space:]]+[A-Za-z0-9.-]+[[:space:]]+inb_${iid}_backend;" "$SNI_CONF" 2>/dev/null || dead_hosts+=("$iid|$dom")
-  done < <(sqlite3 "$XUI_DB" "SELECT inbound_id, COALESCE(sni,'') FROM hosts WHERE port=443;" 2>/dev/null || true)
+  done < <(sqlite3 "$XUI_DB" "SELECT h.inbound_id, COALESCE(h.sni,'') FROM hosts h JOIN inbounds i ON i.id=h.inbound_id WHERE h.port=443 AND $_host_guard AND $(_xui_host_ng_guard h);" 2>/dev/null || true)
 
   # 4) upstream-ы, на которые не ссылается ни одна map-запись
   local _ure='^upstream ([A-Za-z0-9_-]+) \{'
@@ -11029,6 +11281,9 @@ sni_cleanup_stale() {
   askyn confirm "Удалить?" "y"
   [[ "$confirm" == true ]] || return 0
 
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
   for row in "${dead_map[@]}"; do
     IFS='|' read -r dom be iid <<<"$row"
     sni_map_remove "$dom"
@@ -11036,14 +11291,14 @@ sni_cleanup_stale() {
     unset "SNI_USED[$dom]" 2>/dev/null || true
     if [[ -n "$iid" ]]; then
       stack_del_decoy "$dom"
-      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
-      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom';" 2>/dev/null || true
+      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
+      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom' AND $_lh AND $_lng;" 2>/dev/null || true
     fi
     log "Удалено из SNI: $dom"
   done
   for row in "${dead_hosts[@]}"; do
     IFS='|' read -r iid dom <<<"$row"
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
     log "Очищен SNI-флаг hosts: инбаунд #$iid"
   done
   for uname in "${dead_upstreams[@]}"; do
@@ -13945,7 +14200,11 @@ panel_domain_migrate() {
   # 2) БД панели: webDomain + hosts
   systemctl stop x-ui 2>/dev/null || true
   sqlite3 "$XUI_DB" "UPDATE settings SET value='$new' WHERE key='webDomain';" 2>/dev/null || true
-  sqlite3 "$XUI_DB" "UPDATE hosts SET address='$new' WHERE address='$old';" 2>/dev/null || true
+  # только локальные hosts без привязки к узлам: hosts узлов (другая панель) не наши
+  local _lh_mig _lng_mig
+  _lh_mig=$(xui_local_host_row_sql)
+  _lng_mig=$(_xui_host_ng_guard)
+  sqlite3 "$XUI_DB" "UPDATE hosts SET address='$new' WHERE address='$old' AND $_lh_mig AND $_lng_mig;" 2>/dev/null || true
 
   # 3) nginx: панельные вхождения old → new (домен панели нигде больше не используется)
   local oesc="${old//./\\.}"
@@ -14037,8 +14296,8 @@ certs_menu() {
   read -rp "$(echo -e "${B}Выбор:${N} ")" action || action="0"
   [[ "$action" == "0" ]] && return 0
   case "$action" in
-    1) certbot renew --quiet && log "OK" || true ;;
-    2) certbot renew --dry-run 2>&1 | tail -20 || true ;;
+    1) certs_renew_run ;;
+    2) certs_renew_run dry ;;
     3) cert_wildcard_issue ;;
     4) wildcard_toggle ;;
     5) xui_cert_menu_helper ;;

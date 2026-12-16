@@ -272,7 +272,8 @@ add_inbound() {
   [[ -z "$panel_domain" ]] && ask panel_domain "Домен панели" "panel.example.com" '^[a-zA-Z0-9.-]+$'
 
   if [[ "$mode" == "1" ]]; then
-    local id proto port stream count=0
+    local id proto port stream count=0 _node_guard
+    _node_guard=$(xui_local_inbound_sql)
     while IFS='|' read -r id proto port stream; do
       [[ -z "$id" || -z "$proto" ]] && continue
       is_udp_proto "$proto" && continue
@@ -293,10 +294,13 @@ add_inbound() {
         [[ "$do_it" == true ]] && configure_sni_for_inbound "$id" "$proto" "$port" "$panel_domain"
       fi
       count=$((count+1))
-    done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
-    # hosts-строки, ссылающиеся на несуществующие/выключенные инбаунды, — мусор
-    # (например, от старого vless с неверной конечной точкой). Чистим.
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id NOT IN (SELECT id FROM inbounds WHERE enable=1);" 2>/dev/null || true
+    done < <(sqlite3 -separator '|' "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
+    # hosts-строки локальных инбаундов, ссылающиеся на несуществующие/выключенные, — мусор.
+    # hosts узлов (другая панель) НЕ трогаем: они принадлежат узлу.
+    local _lh _lng
+    _lh=$(xui_local_host_row_sql)
+    _lng=$(_xui_host_ng_guard)
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id NOT IN (SELECT id FROM inbounds WHERE enable=1) AND $_lh AND $_lng;" 2>/dev/null || true
     log "Проверено: $count"
     sni_cleanup_stale   # убрать SNI-записи, не занятые инбаундами
     return 0
@@ -307,6 +311,10 @@ add_inbound() {
   local proto="" port=""
   while IFS='|' read -r p po; do proto="$p"; port="$po"; done < <(sqlite3 "$XUI_DB" "SELECT protocol, port FROM inbounds WHERE id=$id AND enable=1;" 2>/dev/null || true)
   [[ -z "$proto" ]] && { err "Инбаунд #$id не найден"; return 1; }
+  if xui_inbound_is_node "$id"; then
+    err "Инбаунд #$id привязан к узлу (другая панель) — его hosts/SNI управляются на узле, здесь не трогаю"
+    return 1
+  fi
   configure_sni_for_inbound "$id" "$proto" "$port" "$panel_domain"
 }
 
@@ -351,6 +359,10 @@ remove_inbound() {
   local exists
   exists=$(sqlite3 "$XUI_DB" "SELECT COUNT(*) FROM inbounds WHERE id=$id;" 2>/dev/null || echo 0)
   [[ "$exists" == "0" && -z "$dom" ]] && { err "Инбаунд #$id не найден ни в SNI, ни в панели"; return 1; }
+  if [[ "$exists" != "0" ]] && xui_inbound_is_node "$id"; then
+    err "Инбаунд #$id привязан к узлу (другая панель) — его hosts/SNI управляются на узле, здесь не удаляю"
+    return 1
+  fi
 
   # защита: домен панели удалять нельзя
   if [[ "$be" == "panel_backend" ]]; then
@@ -434,7 +446,10 @@ remove_inbound() {
     unset "SNI_USED[$dom]" 2>/dev/null || true
     stack_del_decoy "$dom"   # decoy-блок в stack.conf
     local _qd; _qd=$(sql_escape "$dom")
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$_qd' OR (inbound_id=$id AND port=443 AND (COALESCE(sni,'')='' OR sni='$_qd'));" 2>/dev/null || true
+    local _lh _lng
+    _lh=$(xui_local_host_row_sql)
+    _lng=$(_xui_host_ng_guard)
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE (sni='$_qd' AND $_lh AND $_lng) OR (inbound_id=$id AND port=443 AND (COALESCE(sni,'')='' OR sni='$_qd') AND $_lng);" 2>/dev/null || true
     log "SNI-привязка снята: $dom → #$id"
   fi
 
@@ -587,14 +602,19 @@ sni_cleanup_stale() {
     dead_map+=("$pdom|panel_backend|")
   done < <(grep -E "$_pre" "$SNI_CONF" 2>/dev/null | awk '{print $1}' || true)
 
-  # 3) hosts-записи (порт 443 = «SNI включён») у инбаундов, которых нет в SNI
+  # 3) hosts-записи (порт 443 = «SNI включён») у инбаундов, которых нет в SNI.
+  # Только ЛОКАЛЬНЫЕ инбаунды и только строки без привязки к узлам (node_guids
+  # пуст): hosts узлов (другая панель) не являются нашим SNI-флагом — их нельзя
+  # удалять, даже если локального маршрута inb_N нет.
   cdn_profiles_load
+  local _host_guard
+  _host_guard=$(xui_local_inbound_sql i)
   while IFS='|' read -r iid dom; do
     [[ -z "$iid" ]] && continue
     # CDN-инбаунд: его hosts (sni=CDN-домен) живёт через cdn_frontend, не inb_N
     [[ " ${CDN_PROFILE_IDS[*]:-} " == *" $iid "* ]] && continue
     grep -qE "^[[:space:]]+[A-Za-z0-9.-]+[[:space:]]+inb_${iid}_backend;" "$SNI_CONF" 2>/dev/null || dead_hosts+=("$iid|$dom")
-  done < <(sqlite3 "$XUI_DB" "SELECT inbound_id, COALESCE(sni,'') FROM hosts WHERE port=443;" 2>/dev/null || true)
+  done < <(sqlite3 "$XUI_DB" "SELECT h.inbound_id, COALESCE(h.sni,'') FROM hosts h JOIN inbounds i ON i.id=h.inbound_id WHERE h.port=443 AND $_host_guard AND $(_xui_host_ng_guard h);" 2>/dev/null || true)
 
   # 4) upstream-ы, на которые не ссылается ни одна map-запись
   local _ure='^upstream ([A-Za-z0-9_-]+) \{'
@@ -640,6 +660,9 @@ sni_cleanup_stale() {
   askyn confirm "Удалить?" "y"
   [[ "$confirm" == true ]] || return 0
 
+  local _lh _lng
+  _lh=$(xui_local_host_row_sql)
+  _lng=$(_xui_host_ng_guard)
   for row in "${dead_map[@]}"; do
     IFS='|' read -r dom be iid <<<"$row"
     sni_map_remove "$dom"
@@ -647,14 +670,14 @@ sni_cleanup_stale() {
     unset "SNI_USED[$dom]" 2>/dev/null || true
     if [[ -n "$iid" ]]; then
       stack_del_decoy "$dom"
-      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
-      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom';" 2>/dev/null || true
+      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
+      sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE sni='$dom' AND $_lh AND $_lng;" 2>/dev/null || true
     fi
     log "Удалено из SNI: $dom"
   done
   for row in "${dead_hosts[@]}"; do
     IFS='|' read -r iid dom <<<"$row"
-    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443;" 2>/dev/null || true
+    sqlite3 "$XUI_DB" "DELETE FROM hosts WHERE inbound_id=$iid AND port=443 AND $_lh AND $_lng;" 2>/dev/null || true
     log "Очищен SNI-флаг hosts: инбаунд #$iid"
   done
   for uname in "${dead_upstreams[@]}"; do

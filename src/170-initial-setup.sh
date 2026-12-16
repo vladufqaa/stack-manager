@@ -259,12 +259,15 @@ initial_setup() {
 
   declare -A INB_PROTO INB_PORT INB_STREAM
   local -a INB_IDS=()
-  local id proto port stream
+  local id proto port stream _node_guard
+  _node_guard=$(xui_local_inbound_sql)
+  # Инбаунды узлов (другая панель, LucX multi-node) локально не исполняются:
+  # их nginx-маршруты/decoy/hosts/порт/SNI ведёт панель узла — пропускаем.
   while IFS='|' read -r id proto port stream; do
     [[ -z "$id" ]] && continue
     INB_IDS+=("$id")
     INB_PROTO[$id]="$proto"; INB_PORT[$id]="$port"; INB_STREAM[$id]="$stream"
-  done < <(sqlite3 "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0;" 2>/dev/null || true)
+  done < <(sqlite3 "$XUI_DB" "SELECT id, protocol, port, COALESCE(stream_settings,'') FROM inbounds WHERE enable=1 AND port>0 AND $_node_guard;" 2>/dev/null || true)
 
   declare -A DOMAIN HIDE TLS_PORT DECOY_TPL REALITY_EXT_TARGET_BYID
   for id in "${INB_IDS[@]}"; do
