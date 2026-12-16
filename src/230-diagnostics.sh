@@ -59,6 +59,25 @@ stack_doctor() {
   if grep -q 'worker_connections are not enough' /var/log/nginx/error.log 2>/dev/null; then
     warn2 "в error.log есть «worker_connections are not enough» — 443 упирается в лимит соединений"
   fi
+  # conntrack-guard: забитая таблица соединений = новые коннекты молча теряются
+  if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    local ct_max ct_cur ct_buck ct_pct
+    ct_max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+    ct_cur=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+    ct_buck=$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo "")
+    if [[ "$ct_max" =~ ^[0-9]+$ && "$ct_cur" =~ ^[0-9]+$ && "$ct_max" -gt 0 ]]; then
+      ct_pct=$(( ct_cur * 100 / ct_max ))
+      if (( ct_max < 65536 )); then
+        warn2 "nf_conntrack_max=$ct_max — мало (дефолт малых ВМ), занято $ct_cur ($ct_pct%)${ct_buck:+, hashsize=$ct_buck}"
+        hint "п.1 / самопочинка — conntrack_tune поднимет до 131072"
+      elif (( ct_pct >= 80 )); then
+        bad "nf_conntrack: $ct_cur/$ct_max ($ct_pct%) — таблица почти забита (новые соединения теряются)"
+        hint "проверь нагрузку/флуд; conntrack_tune поднимет максимум"
+      else
+        ok "nf_conntrack: $ct_cur/$ct_max ($ct_pct%)${ct_buck:+, hashsize=$ct_buck}"
+      fi
+    fi
+  fi
 
   echo -e "${B}— Сертификаты (истекают < 14 дн — [!]) —${N}"
   local ldir crt end_left
@@ -73,6 +92,25 @@ stack_doctor() {
     done
   else
     warn2 "сертов в /etc/letsencrypt/live нет"
+  fi
+  # автопродление: таймер (или cron) + deploy-хук. Без хука серт обновится в
+  # live/, но x-ui/nginx/AdGuard продолжат держать старый в памяти до рестарта.
+  local chook=/etc/letsencrypt/renewal-hooks/deploy/stack-cert-mirror.sh
+  local cert_auto=false
+  if systemctl is-active --quiet certbot.timer 2>/dev/null || systemctl is-enabled --quiet certbot.timer 2>/dev/null; then
+    cert_auto=true
+  fi
+  crontab -l 2>/dev/null | grep -qE 'certbot[[:space:]]+renew' && cert_auto=true
+  if [[ "$cert_auto" == true ]]; then
+    if [[ -x "$chook" ]]; then
+      ok "автопродление сертов настроено, deploy-хук на месте"
+    else
+      bad "автопродление есть, а deploy-хука $chook нет — сервисы будут держать старый серт"
+      hint "п.1 — восстановит хук (stack-cert-mirror.sh)"
+    fi
+  else
+    bad "автопродление сертов не настроено (certbot.timer не активен и cron-строки нет)"
+    hint "systemctl enable --now certbot.timer; хук восстановит п.1"
   fi
 
   echo -e "${B}— UFW —${N}"

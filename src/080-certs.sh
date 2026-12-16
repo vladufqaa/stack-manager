@@ -19,6 +19,24 @@ cert_mirror_to_certroot() {   # <live-dir> <domain> → echo "<fullchain> <privk
 # deploy-hook: после каждого certbot renew — рестарт панели/nginx/AdGuard
 # (серты живут в live/, зеркало упразднено). Хук перезаписывается при каждом
 # запуске скрипта — старая версия с зеркалом не должна выжить.
+# ВАЖНО: без этого хука продление (таймер/меню) обновит файлы в live/, но
+# x-ui/nginx/AdGuard продолжат держать старый серт в памяти до ручного рестарта.
+cert_deploy_hook_install() {
+  [[ -d /etc/letsencrypt ]] || return 0
+  local hook=/etc/letsencrypt/renewal-hooks/deploy/stack-cert-mirror.sh
+  mkdir -p "$(dirname "$hook")" 2>/dev/null || true
+  cat > "$hook" <<'HOOK' 2>/dev/null || return 0
+#!/usr/bin/env bash
+# stack-manager: после renew рестартуем потребителей сертов (серты в live/)
+systemctl restart x-ui 2>/dev/null || true
+nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+if [ -f /opt/AdGuardHome/AdGuardHome.yaml ] && grep -q "certificate_path: /etc/letsencrypt/live/" /opt/AdGuardHome/AdGuardHome.yaml 2>/dev/null; then
+  systemctl restart AdGuardHome 2>/dev/null || systemctl restart adguardhome 2>/dev/null || true
+fi
+HOOK
+  chmod +x "$hook" 2>/dev/null || true
+  return 0
+}
 
 # Вписывает пути сертификатов в settings инбаундов:
 #   naive/anytls/trusttunnel/tproxy → settings.certFile/keyFile

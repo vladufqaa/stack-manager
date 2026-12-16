@@ -4,6 +4,17 @@
 
 Все заметные изменения Stack Manager собраны в этом файле.
 
+## [1.0.46] — 2026-12-16
+
+### Исправлено
+
+- `ensure_deps` и `cert_renewal_hooks_install` теперь действительно создают certbot deploy-хук `/etc/letsencrypt/renewal-hooks/deploy/stack-cert-mirror.sh` (рестарт x-ui/nginx/AdGuard после продления). Раньше он упоминался в uninstall/миграции, но на чистой установке не создавался — после автопродления сервисы могли держать старый сертификат в памяти.
+
+### Добавлено
+
+- `conntrack_tune` (в `ensure_deps`): идемпотентно поднимает `nf_conntrack_max` до 131072 и `hashsize` до 32768 с сохранением в `/etc/sysctl.d/99-stack-conntrack.conf` и `/etc/modprobe.d/99-stack-conntrack.conf`; чужое большее значение не понижается.
+- `stack_doctor`: проверки `nf_conntrack` (max/занятость/hashsize, предупреждение при max<65536 и ≥80% занятости) и автопродления сертов (certbot.timer/cron + наличие deploy-хука).
+
 ## [1.0.45] — 2026-12-16
 
 ### Исправлено

@@ -931,6 +931,9 @@ $(certbot certonly --standalone --non-interactive --agree-tos --keep-until-expir
 # :80 в UFW (наружу 80 закрыт по принципу стека).
 cert_renewal_hooks_install() {
   [[ -d /etc/letsencrypt ]] || return 0
+  # deploy-хук (рестарт x-ui/nginx/AdGuard после продления) — тоже часть
+  # механизма автопродления: без него сервисы держат старый серт в памяти
+  cert_deploy_hook_install 2>/dev/null || true
   local pre=/etc/letsencrypt/renewal-hooks/pre/stack-acme-ufw-open.sh
   local post=/etc/letsencrypt/renewal-hooks/post/stack-acme-ufw-close.sh
   mkdir -p "$(dirname "$pre")" "$(dirname "$post")" 2>/dev/null || true

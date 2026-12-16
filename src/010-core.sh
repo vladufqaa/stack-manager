@@ -330,6 +330,9 @@ NGINXCFG
     warn "nginx: модуль stream не подключился — 443/SNI работать не будет (проверь пакет libnginx-mod-stream)"
   fi
   nginx_tune_limits
+  # certbot deploy-hook: после автопродления сервисы должны перечитать серт
+  command -v certbot >/dev/null 2>&1 && { cert_deploy_hook_install 2>/dev/null || true; }
+  conntrack_tune
 }
 
 # nginx держит под SNI-роутингом ВСЕ клиентские соединения на 443. Дефолтов
@@ -382,6 +385,54 @@ nginx_tune_limits() {
 
 get_random_port() { echo $(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 )); }
 gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "$1"; }
+
+# conntrack-guard: на малых ВМ таблица nf_conntrack (дефолт часто 8192) быстро
+# забивается трафиком — новые соединения молча отбрасываются, сервер «тупит».
+# Идемпотентно поднимаем nf_conntrack_max до 131072 (min) и hashsize=max/4;
+# сохраняем в /etc/sysctl.d, чтобы пережило перезагрузку. Чужое большее
+# значение не понижаем.
+conntrack_tune() {
+  local maxf=/proc/sys/net/netfilter/nf_conntrack_max
+  local hashf=/sys/module/nf_conntrack/parameters/hashsize
+  local f=/etc/sysctl.d/99-stack-conntrack.conf
+  local mf=/etc/modprobe.d/99-stack-conntrack.conf
+  local want=131072 want_hash=32768 cur=0 hcur=0
+  [[ -r "$maxf" ]] || return 0
+  cur=$(cat "$maxf" 2>/dev/null || echo 0)
+  [[ "$cur" =~ ^[0-9]+$ ]] || return 0
+  # текущий hashsize не понижаем (если он больше нашего — сохраняем его)
+  if [[ -r "$hashf" ]]; then
+    hcur=$(cat "$hashf" 2>/dev/null || echo 0)
+    [[ "$hcur" =~ ^[0-9]+$ ]] || hcur=0
+  fi
+  (( hcur > want_hash )) && want_hash=$hcur
+  # Уже всё на месте — ничего не делаем
+  if (( cur >= want )) && [[ -f "$f" ]] && grep -q "nf_conntrack_max = $want" "$f" 2>/dev/null \
+     && [[ -f "$mf" ]] && grep -q "hashsize=$want_hash" "$mf" 2>/dev/null; then
+    return 0
+  fi
+  if (( cur < want )); then
+    if ! sysctl -w "net.netfilter.nf_conntrack_max=$want" >/dev/null 2>&1; then
+      echo "$want" > "$maxf" 2>/dev/null || { warn "conntrack: не удалось поднять nf_conntrack_max (нет прав?)"; return 0; }
+    fi
+  fi
+  if [[ -w "$hashf" ]] && (( hcur < want_hash )); then
+    echo "$want_hash" > "$hashf" 2>/dev/null || true
+  fi
+  mkdir -p /etc/sysctl.d /etc/modprobe.d 2>/dev/null || true
+  cat > "$f" <<EOF 2>/dev/null || true
+# stack-manager: conntrack-guard — на малых ВМ дефолтная таблица (8192) забивается
+net.netfilter.nf_conntrack_max = $want
+EOF
+  # hashsize — параметр модуля, через sysctl не пишется: задаём опцией modprobe
+  cat > "$mf" <<EOF 2>/dev/null || true
+# stack-manager: conntrack-guard (hashsize = nf_conntrack_max / 4)
+options nf_conntrack hashsize=$want_hash
+EOF
+  sysctl -p "$f" >/dev/null 2>&1 || true
+  log "conntrack: nf_conntrack_max=$want, hashsize=$want_hash (защита от забитой таблицы соединений)"
+  return 0
+}
 
 port_in_use() {
   local p="$1"

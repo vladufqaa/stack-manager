@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-STACK_MANAGER_VERSION="1.0.45"
+STACK_MANAGER_VERSION="1.0.46"
 # =====================================================================
 # stack-manager.sh — управление SNI-стеком (3x-ui/LucX + AdGuard)
 #   - Установка AdGuard Home (если не установлен)
@@ -640,6 +640,9 @@ NGINXCFG
     warn "nginx: модуль stream не подключился — 443/SNI работать не будет (проверь пакет libnginx-mod-stream)"
   fi
   nginx_tune_limits
+  # certbot deploy-hook: после автопродления сервисы должны перечитать серт
+  command -v certbot >/dev/null 2>&1 && { cert_deploy_hook_install 2>/dev/null || true; }
+  conntrack_tune
 }
 
 # nginx держит под SNI-роутингом ВСЕ клиентские соединения на 443. Дефолтов
@@ -692,6 +695,54 @@ nginx_tune_limits() {
 
 get_random_port() { echo $(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 )); }
 gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "$1"; }
+
+# conntrack-guard: на малых ВМ таблица nf_conntrack (дефолт часто 8192) быстро
+# забивается трафиком — новые соединения молча отбрасываются, сервер «тупит».
+# Идемпотентно поднимаем nf_conntrack_max до 131072 (min) и hashsize=max/4;
+# сохраняем в /etc/sysctl.d, чтобы пережило перезагрузку. Чужое большее
+# значение не понижаем.
+conntrack_tune() {
+  local maxf=/proc/sys/net/netfilter/nf_conntrack_max
+  local hashf=/sys/module/nf_conntrack/parameters/hashsize
+  local f=/etc/sysctl.d/99-stack-conntrack.conf
+  local mf=/etc/modprobe.d/99-stack-conntrack.conf
+  local want=131072 want_hash=32768 cur=0 hcur=0
+  [[ -r "$maxf" ]] || return 0
+  cur=$(cat "$maxf" 2>/dev/null || echo 0)
+  [[ "$cur" =~ ^[0-9]+$ ]] || return 0
+  # текущий hashsize не понижаем (если он больше нашего — сохраняем его)
+  if [[ -r "$hashf" ]]; then
+    hcur=$(cat "$hashf" 2>/dev/null || echo 0)
+    [[ "$hcur" =~ ^[0-9]+$ ]] || hcur=0
+  fi
+  (( hcur > want_hash )) && want_hash=$hcur
+  # Уже всё на месте — ничего не делаем
+  if (( cur >= want )) && [[ -f "$f" ]] && grep -q "nf_conntrack_max = $want" "$f" 2>/dev/null \
+     && [[ -f "$mf" ]] && grep -q "hashsize=$want_hash" "$mf" 2>/dev/null; then
+    return 0
+  fi
+  if (( cur < want )); then
+    if ! sysctl -w "net.netfilter.nf_conntrack_max=$want" >/dev/null 2>&1; then
+      echo "$want" > "$maxf" 2>/dev/null || { warn "conntrack: не удалось поднять nf_conntrack_max (нет прав?)"; return 0; }
+    fi
+  fi
+  if [[ -w "$hashf" ]] && (( hcur < want_hash )); then
+    echo "$want_hash" > "$hashf" 2>/dev/null || true
+  fi
+  mkdir -p /etc/sysctl.d /etc/modprobe.d 2>/dev/null || true
+  cat > "$f" <<EOF 2>/dev/null || true
+# stack-manager: conntrack-guard — на малых ВМ дефолтная таблица (8192) забивается
+net.netfilter.nf_conntrack_max = $want
+EOF
+  # hashsize — параметр модуля, через sysctl не пишется: задаём опцией modprobe
+  cat > "$mf" <<EOF 2>/dev/null || true
+# stack-manager: conntrack-guard (hashsize = nf_conntrack_max / 4)
+options nf_conntrack hashsize=$want_hash
+EOF
+  sysctl -p "$f" >/dev/null 2>&1 || true
+  log "conntrack: nf_conntrack_max=$want, hashsize=$want_hash (защита от забитой таблицы соединений)"
+  return 0
+}
 
 port_in_use() {
   local p="$1"
@@ -3816,6 +3867,24 @@ cert_mirror_to_certroot() {   # <live-dir> <domain> → echo "<fullchain> <privk
 # deploy-hook: после каждого certbot renew — рестарт панели/nginx/AdGuard
 # (серты живут в live/, зеркало упразднено). Хук перезаписывается при каждом
 # запуске скрипта — старая версия с зеркалом не должна выжить.
+# ВАЖНО: без этого хука продление (таймер/меню) обновит файлы в live/, но
+# x-ui/nginx/AdGuard продолжат держать старый серт в памяти до ручного рестарта.
+cert_deploy_hook_install() {
+  [[ -d /etc/letsencrypt ]] || return 0
+  local hook=/etc/letsencrypt/renewal-hooks/deploy/stack-cert-mirror.sh
+  mkdir -p "$(dirname "$hook")" 2>/dev/null || true
+  cat > "$hook" <<'HOOK' 2>/dev/null || return 0
+#!/usr/bin/env bash
+# stack-manager: после renew рестартуем потребителей сертов (серты в live/)
+systemctl restart x-ui 2>/dev/null || true
+nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+if [ -f /opt/AdGuardHome/AdGuardHome.yaml ] && grep -q "certificate_path: /etc/letsencrypt/live/" /opt/AdGuardHome/AdGuardHome.yaml 2>/dev/null; then
+  systemctl restart AdGuardHome 2>/dev/null || systemctl restart adguardhome 2>/dev/null || true
+fi
+HOOK
+  chmod +x "$hook" 2>/dev/null || true
+  return 0
+}
 
 # Вписывает пути сертификатов в settings инбаундов:
 #   naive/anytls/trusttunnel/tproxy → settings.certFile/keyFile
@@ -5778,6 +5847,9 @@ $(certbot certonly --standalone --non-interactive --agree-tos --keep-until-expir
 # :80 в UFW (наружу 80 закрыт по принципу стека).
 cert_renewal_hooks_install() {
   [[ -d /etc/letsencrypt ]] || return 0
+  # deploy-хук (рестарт x-ui/nginx/AdGuard после продления) — тоже часть
+  # механизма автопродления: без него сервисы держат старый серт в памяти
+  cert_deploy_hook_install 2>/dev/null || true
   local pre=/etc/letsencrypt/renewal-hooks/pre/stack-acme-ufw-open.sh
   local post=/etc/letsencrypt/renewal-hooks/post/stack-acme-ufw-close.sh
   mkdir -p "$(dirname "$pre")" "$(dirname "$post")" 2>/dev/null || true
@@ -16283,6 +16355,25 @@ stack_doctor() {
   if grep -q 'worker_connections are not enough' /var/log/nginx/error.log 2>/dev/null; then
     warn2 "в error.log есть «worker_connections are not enough» — 443 упирается в лимит соединений"
   fi
+  # conntrack-guard: забитая таблица соединений = новые коннекты молча теряются
+  if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    local ct_max ct_cur ct_buck ct_pct
+    ct_max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+    ct_cur=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+    ct_buck=$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo "")
+    if [[ "$ct_max" =~ ^[0-9]+$ && "$ct_cur" =~ ^[0-9]+$ && "$ct_max" -gt 0 ]]; then
+      ct_pct=$(( ct_cur * 100 / ct_max ))
+      if (( ct_max < 65536 )); then
+        warn2 "nf_conntrack_max=$ct_max — мало (дефолт малых ВМ), занято $ct_cur ($ct_pct%)${ct_buck:+, hashsize=$ct_buck}"
+        hint "п.1 / самопочинка — conntrack_tune поднимет до 131072"
+      elif (( ct_pct >= 80 )); then
+        bad "nf_conntrack: $ct_cur/$ct_max ($ct_pct%) — таблица почти забита (новые соединения теряются)"
+        hint "проверь нагрузку/флуд; conntrack_tune поднимет максимум"
+      else
+        ok "nf_conntrack: $ct_cur/$ct_max ($ct_pct%)${ct_buck:+, hashsize=$ct_buck}"
+      fi
+    fi
+  fi
 
   echo -e "${B}— Сертификаты (истекают < 14 дн — [!]) —${N}"
   local ldir crt end_left
@@ -16297,6 +16388,25 @@ stack_doctor() {
     done
   else
     warn2 "сертов в /etc/letsencrypt/live нет"
+  fi
+  # автопродление: таймер (или cron) + deploy-хук. Без хука серт обновится в
+  # live/, но x-ui/nginx/AdGuard продолжат держать старый в памяти до рестарта.
+  local chook=/etc/letsencrypt/renewal-hooks/deploy/stack-cert-mirror.sh
+  local cert_auto=false
+  if systemctl is-active --quiet certbot.timer 2>/dev/null || systemctl is-enabled --quiet certbot.timer 2>/dev/null; then
+    cert_auto=true
+  fi
+  crontab -l 2>/dev/null | grep -qE 'certbot[[:space:]]+renew' && cert_auto=true
+  if [[ "$cert_auto" == true ]]; then
+    if [[ -x "$chook" ]]; then
+      ok "автопродление сертов настроено, deploy-хук на месте"
+    else
+      bad "автопродление есть, а deploy-хука $chook нет — сервисы будут держать старый серт"
+      hint "п.1 — восстановит хук (stack-cert-mirror.sh)"
+    fi
+  else
+    bad "автопродление сертов не настроено (certbot.timer не активен и cron-строки нет)"
+    hint "systemctl enable --now certbot.timer; хук восстановит п.1"
   fi
 
   echo -e "${B}— UFW —${N}"
