@@ -34,7 +34,23 @@ auto_backup_stack() {
   local bd="/root/stack-backups/auto-$(date +%Y%m%d-%H%M%S)"
   local saved=false
   mkdir -p "$bd" 2>/dev/null || return 0
-  [[ -f "$XUI_DB" ]] && { cp -a "$XUI_DB" "$bd/" 2>/dev/null && saved=true; }
+  # x-ui.db работает в WAL: простой cp основного файла теряет свежие транзакции
+  # из -wal (снимок получается устаревшим/несогласованным). Снимаем через
+  # sqlite backup API; при отсутствии python3 — старый fallback cp.
+  if [[ -f "$XUI_DB" ]]; then
+    if python3 - "$XUI_DB" "$bd/x-ui.db" <<'PYAUTOBK' 2>/dev/null
+import sqlite3, sys
+src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=30)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+finally:
+    dst.close(); src.close()
+PYAUTOBK
+    then saved=true
+    else cp -a "$XUI_DB" "$bd/" 2>/dev/null && saved=true
+    fi
+  fi
   for f in /etc/nginx/sites-available/stack.conf /etc/nginx/sites-enabled/stack.conf \
            /etc/nginx/streams-enabled/sni-router.conf /etc/nginx/streams-available/sni-router.conf; do
     [[ -f "$f" ]] && cp -a "$f" "$bd/" 2>/dev/null && saved=true

@@ -28,6 +28,8 @@ server {
 }
 EOF
   fi
+  # IPv6: если у сервера есть глобальный IPv6 — слушаем :443 и на [::]
+  ipv6_global_present && ipv6_fix_sni_file "$SNI_CONF" >/dev/null 2>&1 || true
 }
 sni_upstream_add() {
   local name="$1" port="$2"

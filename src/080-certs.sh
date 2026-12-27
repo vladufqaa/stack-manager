@@ -514,6 +514,8 @@ uninstall_heal_timer() {
   systemctl disable --now stack-heal.timer 2>/dev/null || true
   rm -f /etc/systemd/system/stack-heal.service /etc/systemd/system/stack-heal.timer
   systemctl daemon-reload 2>/dev/null || true
+  # убрать «not-found failed» из systemctl --failed после удаления юнита
+  systemctl reset-failed stack-heal.service 2>/dev/null || true
 }
 
 # =====================================================================

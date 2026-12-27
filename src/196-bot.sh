@@ -678,7 +678,10 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+  # без сервиса и скрипта таймер падает «unit ... not loaded» — создаём их
+  xui_db_backup_install 2>/dev/null || true
   systemctl daemon-reload
+  systemctl reset-failed xui-db-backup.service xui-db-backup.timer 2>/dev/null || true
   systemctl enable --now xui-db-backup.timer >/dev/null 2>&1
   printf '✅ Бэкап: %s (OnCalendar=%s). Документ будет приходить в этот чат.' "$name" "$cal"
 }
@@ -691,11 +694,11 @@ EV_XRAY=1                              # Сбой Xray
 EV_NODE=1; NODE_FAILS=1; EV_NODEUP=0   # Узел ⛔ / ↩️
 EV_CPU=0; CPU_TH=90; EV_RAM=0; RAM_TH=90  # Система (в панели по умолчанию выкл)
 EV_LOGIN=1                             # Попытка входа
-EV_NGINX=1; EV_ADG=1; EV_DISK=0; DISK_TH=85; EV_CERT=1; EV_BKFAIL=1  # nginx/adguard упал, диск, серты ≤7д, бэкап упал
+EV_NGINX=1; EV_ADG=1; EV_DISK=0; DISK_TH=85; EV_CERT=1; EV_BKFAIL=1; EV_DNS=1  # nginx/adguard/диск/серты/бэкап/ошибки Xray DNS
 OUT_CNT=0; OUT_BAD=0; XRAY_BAD=0; XRAY_LAST=0
 NODE_CNT=0; NODE_BAD=0; NODE_LAST=0
 CPU_LAST=0; RAM_LAST=0
-NGX_BAD=0; NGX_LAST=0; ADG_BAD=0; ADG_LAST=0; DISK_LAST=0; CERT_LAST=0; CERT_CHK=-3600; BKF_LAST=0
+NGX_BAD=0; NGX_LAST=0; ADG_BAD=0; ADG_LAST=0; DISK_LAST=0; CERT_LAST=0; CERT_CHK=-3600; BKF_LAST=0; XDNS_LAST=0
 LOG_POS=0; LAST_MON=-1
 
 mon_load() {
@@ -711,7 +714,7 @@ mon_load() {
       EV_CPU) EV_CPU=$v ;; CPU_TH) CPU_TH=$v ;; EV_RAM) EV_RAM=$v ;; RAM_TH) RAM_TH=$v ;;
       EV_LOGIN) EV_LOGIN=$v ;;
       EV_NGINX) EV_NGINX=$v ;; EV_ADG) EV_ADG=$v ;; EV_DISK) EV_DISK=$v ;; DISK_TH) DISK_TH=$v ;;
-      EV_CERT) EV_CERT=$v ;; EV_BKFAIL) EV_BKFAIL=$v ;;
+      EV_CERT) EV_CERT=$v ;; EV_BKFAIL) EV_BKFAIL=$v ;; EV_DNS) EV_DNS=$v ;; XDNS_LAST) XDNS_LAST=$v ;;
       OUT_CNT) OUT_CNT=$v ;; OUT_BAD) OUT_BAD=$v ;; XRAY_BAD) XRAY_BAD=$v ;; XRAY_LAST) XRAY_LAST=$v ;;
       NODE_CNT) NODE_CNT=$v ;; NODE_BAD) NODE_BAD=$v ;; NODE_LAST) NODE_LAST=$v ;;
       CPU_LAST) CPU_LAST=$v ;; RAM_LAST) RAM_LAST=$v ;;
@@ -744,6 +747,8 @@ EV_DISK=$EV_DISK
 DISK_TH=$DISK_TH
 EV_CERT=$EV_CERT
 EV_BKFAIL=$EV_BKFAIL
+EV_DNS=$EV_DNS
+XDNS_LAST=$XDNS_LAST
 NGX_BAD=$NGX_BAD
 NGX_LAST=$NGX_LAST
 ADG_BAD=$ADG_BAD
@@ -896,6 +901,15 @@ ${bad}Перевыпусти через stack-manager › серты."
     st=$(systemctl is-failed xui-db-backup.service 2>/dev/null)
     if [[ "$st" == "failed" ]] && (( now - BKF_LAST >= 21600 )); then
       mon_alert "💾 <b>Бэкап БД упал</b> — детали: journalctl -u xui-db-backup"; BKF_LAST=$now
+    fi
+  fi
+  # Xray DNS: ошибки DoH за последние 10 минут (≥3) → алерт, не чаще раза в 30 мин
+  if (( EV_DNS == 1 && now - XDNS_LAST >= 1800 )); then
+    local xdn=""
+    xdn=$(journalctl -u x-ui --since '10 minutes ago' --no-pager 2>/dev/null | grep -c 'app/dns: failed to retrieve response' || true)
+    if [[ "$xdn" =~ ^[0-9]+$ ]] && (( xdn >= 3 )); then
+      mon_alert "🌐 <b>Xray DNS: ошибки</b> — ${xdn} за 10 мин. Проверь DoH (DNS Xray / журнал x-ui)."
+      XDNS_LAST=$now
     fi
   fi
   mon_save

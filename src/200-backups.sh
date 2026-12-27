@@ -920,19 +920,35 @@ else:
     host_map = {}
     for h in hosts:
         host_map[h] = ip
+    # Self-hosted DoH (5/6) может периодически тормозить/падать (как показала
+    # практика: context deadline exceeded у Xray → «VPN зависает»). Поэтому для
+    # него основной — быстрый публичный Cloudflare DoH (timeout 2s), а
+    # self-hosted AdGuard — резервный (подключается только при сбое основного).
+    use_fallback = mode in ("5", "6")
+    if use_fallback:
+        for h in ("cloudflare-dns.com", "one.one.one.one"):
+            host_map.setdefault(h, "1.1.1.1")
+        servers = [
+            {"address": "https://cloudflare-dns.com/dns-query", "skipFallback": False,
+             "queryStrategy": "UseIPv4", "timeoutMs": 2000},
+            {"address": url, "skipFallback": False,
+             "queryStrategy": "UseIPv4", "timeoutMs": 4000},
+        ]
+    else:
+        servers = [{"address": url, "skipFallback": True,
+                    "queryStrategy": "UseIPv4", "timeoutMs": 4000}]
     cfg["dns"] = {
         "tag": "dns_inbound",
         "queryStrategy": "UseIPv4",
         "disableCache": False,
-        "disableFallback": True,
-        "disableFallbackIfMatch": True,
+        "disableFallback": not use_fallback,
+        "disableFallbackIfMatch": not use_fallback,
         "useSystemHosts": False,
         "enableParallelQuery": False,
         "serveStale": False,
         "serveExpiredTTL": 0,
         "hosts": host_map,
-        "servers": [{"address": url, "skipFallback": True,
-                      "queryStrategy": "UseIPv4", "timeoutMs": 4000}]
+        "servers": servers
     }
     cfg["fakedns"] = None
     for ob in cfg.get("outbounds", []):
@@ -988,6 +1004,7 @@ PYXDNS
     log "DNS Xray: системный режим (управляемый DNS удалён), routing=AsIs"
   else
     log "DNS Xray применён: $doh_url · routing=IPIfNonMatch · queryStrategy=UseIPv4"
+    [[ "$mode" == "5" || "$mode" == "6" ]] && log "  основной: Cloudflare DoH (1.1.1.1), fallback: $doh_url"
   fi
 }
 

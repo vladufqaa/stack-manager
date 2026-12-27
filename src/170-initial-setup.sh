@@ -619,6 +619,7 @@ initial_setup() {
     echo
     echo "server {"
     echo "    listen 443;"
+    ipv6_global_present && echo "    listen [::]:443;"
     echo "    proxy_pass \$backend;"
     echo "    ssl_preread on;"
     echo "    proxy_connect_timeout 5s;"
@@ -768,6 +769,8 @@ server {
 }
 EOF
   }
+  # IPv6: если у сервера есть глобальный IPv6 — слушаем :80 и на [::]
+  ipv6_global_present && ipv6_fix_http_file "$STACK_CONF" >/dev/null 2>&1 || true
 
   for id in "${INB_IDS[@]}"; do
     [[ "${HIDE[$id]}" == true ]] || continue

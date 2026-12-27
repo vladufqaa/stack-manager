@@ -4,6 +4,25 @@
 
 Все заметные изменения Stack Manager собраны в этом файле.
 
+## [1.0.47] — 2026-12-27
+
+### Добавлено
+
+- IPv6 ingress: если у сервера есть глобальный IPv6-адрес, nginx автоматически слушает `[::]:443` (SNI-роутер) и `[::]:80 default_server` (ACME/redirect) — VPN/панель доступны по IPv6-адресу и AAAA-записи. Внутренние сервисы (x-ui, панель, подписки, decoy, upstream) остаются на 127.0.0.1. Для уже настроенных серверов работает `ipv6_ingress_sync` из `ensure_deps` (с бэкапом/откатом при ошибке `nginx -t`); в свежих конфигах listen `[::]` добавляется сразу при генерации SNI-роутера и stack.conf. `stack_doctor` предупреждает, если IPv6 есть, а `[::]:443` не слушается.
+- Xray DNS: для self-hosted DoH (профили 5/6, `xray_dns_apply`) теперь основной — быстрый Cloudflare DoH (`https://cloudflare-dns.com/dns-query`, 1.1.1.1, `timeoutMs=2000`), а self-hosted DoH — резервный (`timeoutMs=4000`, подключается только при сбое/таймауте основного); `disableFallback=false`. Публичные профили 2–4 не меняются. `stack_doctor` показывает число ошибок `app/dns: failed to retrieve response` за час и предупреждает о проблемах Xray DNS.
+- Восстановление БД: `/usr/local/sbin/xui-db-restore.sh <backup.db>` (создаётся вместе с backup-скриптом). Проверяет целостность/наличие settings+inbounds, снимает страховочную копию текущей БД, останавливает x-ui, подменяет x-ui.db, удаляет -wal/-shm, запускает x-ui; при сбое старта откатывает прежнюю БД.
+- TG-алерт об ошибках Xray DNS: `mon_tick` раз в 10 мин считает `app/dns: failed to retrieve response`; при ≥3 ошибках шлёт алерт админу (не чаще раза в 30 мин). Настройка EV_DNS=1 / XDNS_LAST сохраняется в `/root/.tg-stack-bot-mon.env`.
+- Плановые снимки состояния стека: `stack-backup.timer` (ежедневно 03:30, Persistent) → `stack-manager.sh --auto-backup` → `auto_backup_stack` (auto-* в `/root/stack-backups`, хранятся 5). Сервис/таймер создаёт `stack_backup_timer_install`.
+- IPv6 для UDP: новые hysteria2/generic-udp инбаунды при наличии глобального IPv6 слушают `::` (dual-stack); существующие hysteria-инбаунды переводит `ipv6_udp_listen_sync` (stop x-ui → страховочный снимок → UPDATE listen='::' → start x-ui с откатом при сбое). AWG — kernel-интерфейс, адрес не привязан (слушает все адреса). QWDTT/CSQTT (IPv4-sidecar) не тронуты.
+
+### Исправлено
+
+- `stack_doctor`: проверка `listen [::]:443` для IPv6 и ошибок Xray DNS.
+- `ensure_deps`: автоматически дочищает легаси-таймер `stack-heal.timer`/`.service` у старых установок (он падал каждые 2 минуты с `heal_once: command not found` и засорял журнал).
+- Бэкап БД x-ui не работал: `xui-db-backup.timer` был включён, но `xui-db-backup.service` и `/usr/local/sbin/xui-db-backup.sh` нигде не создавались — таймер падал, кнопка «Бэкап БД» в TG-боте звала несуществующий скрипт. Добавлен модуль `src/198-dbbackup.sh`: `xui_db_backup_install` (вызывается из `ensure_deps` и из `bk_set_schedule`) создаёт скрипт (SQLite online-backup через python sqlite3 .backup → `PRAGMA integrity_check` → отправка документа в Telegram админу через прокси TG-выхода → удаление локальной копии) и systemd-сервис `xui-db-backup.service`.
+- `auto_backup_stack` делал `cp -a` файла x-ui.db при активном WAL (на сервере x-ui.db-wal ~4 МБ) — снимок терял свежие транзакции и мог быть несогласованным. Теперь снимает через sqlite backup API (с fallback cp); благодаря плановому `stack-backup.timer` в `/root/stack-backups` появляются свежие auto-* снимки (предупреждение доктора «резервных копий нет» уходит).
+- conntrack sysctl: строка `nf_conntrack_max` в `/etc/sysctl.d/99-stack-conntrack.conf` помечена optional (`-`), чтобы при загрузке не писать ошибку «No such file» до загрузки модуля nf_conntrack (фактический максимум задаёт hashsize / runtime sysctl).
+
 ## [1.0.46] — 2026-12-16
 
 ### Исправлено

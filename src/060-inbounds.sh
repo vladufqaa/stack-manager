@@ -221,12 +221,17 @@ EOF
     awg)
       sniffing_json='' ;;   # kernel-инбаунд: без sniffing (как у созданных в UI)
   esac
-  local listen
+  local listen udp_bind="0.0.0.0"
+  # IPv6: если у сервера есть глобальный IPv6, UDP-инбаунды Xray (hysteria2,
+  # generic udp) слушаем на "::" — dual-stack (IPv4-mapped + IPv6). AWG —
+  # kernel-интерфейс (адрес в settings не задаётся, слушает все адреса).
+  ipv6_global_present && udp_bind="::"
   case "$proto" in
-    qwdtt|csqtt|hysteria) listen="" ;;          # порт живёт в settings.listenAddr
-    tproxy)               listen="127.0.0.1" ;; # наружу только через nginx 443
-    awg)                  listen="" ;;          # порт живёт в settings (ListenPort конфига)
-    *) [[ "$net" == "udp" ]] && listen="0.0.0.0" || listen="127.0.0.1" ;;
+    qwdtt|csqtt) listen="" ;;          # порт живёт в settings.listenAddr (IPv4 sidecar)
+    hysteria)    listen="$udp_bind" ;; # xray udp: 0.0.0.0 (IPv4) или :: (dual-stack)
+    tproxy)      listen="127.0.0.1" ;; # наружу только через nginx 443
+    awg)         listen="" ;;          # порт живёт в settings (ListenPort конфига)
+    *) [[ "$net" == "udp" ]] && listen="$udp_bind" || listen="127.0.0.1" ;;
   esac
   local tag_name="inbound-$port"
   case "$proto" in

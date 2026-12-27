@@ -198,6 +198,7 @@ PY
     echo
     echo 'server {'
     echo '    listen 443;'
+    ipv6_global_present && echo '    listen [::]:443;'
     echo '    proxy_pass $backend;'
     echo '    ssl_preread on;'
     echo '    proxy_connect_timeout 5s;'
@@ -330,8 +331,19 @@ NGINXCFG
     warn "nginx: модуль stream не подключился — 443/SNI работать не будет (проверь пакет libnginx-mod-stream)"
   fi
   nginx_tune_limits
+  ipv6_ingress_sync
+  ipv6_udp_listen_sync
+  # легаси-таймер stack-heal (heal_once удалён из скрипта) — дочищаем у старых
+  # установок: иначе он каждые 2 минуты падает с «heal_once: command not found»
+  if [[ -e /etc/systemd/system/stack-heal.timer || -e /etc/systemd/system/stack-heal.service ]]; then
+    uninstall_heal_timer >/dev/null 2>&1 || true
+  fi
   # certbot deploy-hook: после автопродления сервисы должны перечитать серт
   command -v certbot >/dev/null 2>&1 && { cert_deploy_hook_install 2>/dev/null || true; }
+  # бэкап БД x-ui в Telegram: скрипт + systemd-сервис (таймер ведёт бот)
+  [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] && { xui_db_backup_install 2>/dev/null || true; }
+  # плановый снимок состояния стека (auto-* в /root/stack-backups) раз в сутки
+  [[ -f /etc/systemd/system/stack-backup.timer ]] || stack_backup_timer_install 2>/dev/null || true
   conntrack_tune
 }
 
@@ -383,6 +395,99 @@ nginx_tune_limits() {
   return 0
 }
 
+# --- IPv6 ingress -----------------------------------------------------------
+# Внутренние сервисы (x-ui, панель, подписки, decoy, upstream'ы) остаются на
+# 127.0.0.1 — nginx проксирует в них сам. Для клиентов ПО IPv6-адресу нужен
+# внешний listen [::]:443 (SNI-роутер) и [::]:80 (ACME/redirect). Включается
+# автоматически, только если у сервера есть глобальный IPv6-адрес.
+ipv6_global_present() {
+  ip -6 addr show scope global 2>/dev/null | grep -qE 'inet6[[:space:]]+[0-9a-fA-F:]+/[0-9]+'
+}
+
+# Добавить listen [::]:443; в SNI-роутер (0 — изменили файл).
+ipv6_fix_sni_file() {   # <file>
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:443([[:space:]]|;)' "$f" 2>/dev/null && return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+443[[:space:]]*;' "$f" 2>/dev/null || return 1
+  sed -i -E '0,/^([[:space:]]*)listen[[:space:]]+443[[:space:]]*;/s//&\n\1listen [::]:443;/' "$f"
+}
+
+# Добавить listen [::]:80 default_server; в HTTP-блок stack.conf.
+ipv6_fix_http_file() {   # <file>
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:80([[:space:]]|;)' "$f" 2>/dev/null && return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+80([[:space:]]+default_server)?[[:space:]]*;' "$f" 2>/dev/null || return 1
+  sed -i -E '0,/^([[:space:]]*)listen[[:space:]]+80([[:space:]]+default_server)?[[:space:]]*;/s//&\n\1listen [::]:80 default_server;/' "$f"
+}
+
+# Идемпотентно включить IPv6 на уже настроенном сервере (с откатом при ошибке).
+ipv6_ingress_sync() {   # [quiet]
+  local quiet="${1:-}"
+  ipv6_global_present || return 0
+  local changed=0 bak=""
+  bak=$(mktemp -d /tmp/sm-ipv6.XXXXXX 2>/dev/null || true)
+  if [[ -n "$bak" ]]; then
+    [[ -n "${SNI_CONF:-}" && -f "$SNI_CONF" ]] && cp -a "$SNI_CONF" "$bak/sni.conf" 2>/dev/null || true
+    [[ -n "${STACK_CONF:-}" && -f "$STACK_CONF" ]] && cp -a "$STACK_CONF" "$bak/stack.conf" 2>/dev/null || true
+  fi
+  if [[ -n "${SNI_CONF:-}" ]] && ipv6_fix_sni_file "$SNI_CONF"; then changed=1; fi
+  if [[ -n "${STACK_CONF:-}" ]] && ipv6_fix_http_file "$STACK_CONF"; then changed=1; fi
+  if (( changed )); then
+    if ! nginx -t >/dev/null 2>&1; then
+      [[ -n "$bak" && -f "$bak/sni.conf" ]] && cp -a "$bak/sni.conf" "$SNI_CONF" 2>/dev/null || true
+      [[ -n "$bak" && -f "$bak/stack.conf" ]] && cp -a "$bak/stack.conf" "$STACK_CONF" 2>/dev/null || true
+      [[ -n "$quiet" ]] || warn "IPv6: nginx -t не прошёл — правки listen [::] откатаны"
+      [[ -n "$bak" ]] && rm -rf "$bak"
+      return 0
+    fi
+    nginx_reload >/dev/null 2>&1 || true
+    [[ -n "$quiet" ]] || log "nginx: включён приём IPv6 (listen [::]:443 и [::]:80)"
+  fi
+  [[ -n "$bak" ]] && rm -rf "$bak"
+  return 0
+}
+
+# Существующие hysteria-инбаунды на IPv6-сервере слушают ''/0.0.0.0 (только IPv4).
+# Переводим их listen на "::" (dual-stack). БД правим при остановленном x-ui,
+# со страховочной копией (sqlite backup API) и откатом при сбое запуска.
+ipv6_udp_listen_sync() {
+  ipv6_global_present || return 0
+  [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || return 0
+  local n
+  n=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT COUNT(*) FROM inbounds WHERE protocol='hysteria' AND enable=1 AND COALESCE(listen,'') IN ('','0.0.0.0');" 2>/dev/null | tr -d '[:space:]')
+  [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) || return 0
+  local bk="/root/stack-backups/x-ui-pre-ipv6udp-$(date +%Y%m%d-%H%M%S).db"
+  mkdir -p /root/stack-backups 2>/dev/null || true
+  local was=false
+  systemctl is-active --quiet x-ui 2>/dev/null && was=true
+  [[ "$was" == true ]] && systemctl stop x-ui 2>/dev/null || true
+  python3 - "$XUI_DB" "$bk" <<'PYIPV6UDP' 2>/dev/null || true
+import sqlite3, sys
+try:
+    src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=30)
+    dst = sqlite3.connect(sys.argv[2])
+    try: src.backup(dst)
+    finally: dst.close(); src.close()
+except Exception:
+    pass
+PYIPV6UDP
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "UPDATE inbounds SET listen='::' WHERE protocol='hysteria' AND enable=1 AND COALESCE(listen,'') IN ('','0.0.0.0');" 2>/dev/null || true
+  [[ "$was" == true ]] && systemctl start x-ui 2>/dev/null || true
+  sleep 1
+  if [[ "$was" == true ]] && ! systemctl is-active --quiet x-ui; then
+    systemctl stop x-ui 2>/dev/null || true
+    [[ -s "$bk" ]] && cp -f "$bk" "$XUI_DB" 2>/dev/null || true
+    rm -f "${XUI_DB}-wal" "${XUI_DB}-shm" 2>/dev/null || true
+    systemctl start x-ui 2>/dev/null || true
+    warn "IPv6 UDP: x-ui не поднялся — listen hysteria откатан"
+    return 0
+  fi
+  log "IPv6 UDP: hysteria-инбаунды переведены на listen :: (dual-stack): $n"
+  return 0
+}
+
 get_random_port() { echo $(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 )); }
 gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "$1"; }
 
@@ -422,7 +527,9 @@ conntrack_tune() {
   mkdir -p /etc/sysctl.d /etc/modprobe.d 2>/dev/null || true
   cat > "$f" <<EOF 2>/dev/null || true
 # stack-manager: conntrack-guard — на малых ВМ дефолтная таблица (8192) забивается
-net.netfilter.nf_conntrack_max = $want
+# '-' = optional: на boot nf_conntrack может быть ещё не загружен (ошибка — не страшна;
+# фактический максимум задаёт hashsize в modprobe-опции ниже / runtime sysctl -w).
+-net.netfilter.nf_conntrack_max = $want
 EOF
   # hashsize — параметр модуля, через sysctl не пишется: задаём опцией modprobe
   cat > "$mf" <<EOF 2>/dev/null || true

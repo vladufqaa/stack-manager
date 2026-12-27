@@ -358,6 +358,16 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     run_bot
     exit $?
   fi
+  # 📦 Плановый снимок стека (stack-backup.timer): bash stack-manager.sh --auto-backup
+  # Без меню и вопросов: detect_env → auto_backup_stack (auto-* в /root/stack-backups).
+  if [[ "${1:-}" == "--auto-backup" ]]; then
+    detect_env
+    # снимок только читает БД/конфиги и пишет в /root/stack-backups — безопасен
+    # и на legacy-установках без маркера .stack-configured
+    [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || exit 0
+    auto_backup_stack
+    exit 0
+  fi
   # 🩺 разовая read-only проверка здоровья без меню: bash stack-manager.sh --status
   # (тот же набор, что в самодиагностике; exit-код 1 — есть проблемы, удобно для cron)
   if [[ "${1:-}" == "--status" ]]; then

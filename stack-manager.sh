@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-STACK_MANAGER_VERSION="1.0.46"
+STACK_MANAGER_VERSION="1.0.47"
 # =====================================================================
 # stack-manager.sh — управление SNI-стеком (3x-ui/LucX + AdGuard)
 #   - Установка AdGuard Home (если не установлен)
@@ -508,6 +508,7 @@ PY
     echo
     echo 'server {'
     echo '    listen 443;'
+    ipv6_global_present && echo '    listen [::]:443;'
     echo '    proxy_pass $backend;'
     echo '    ssl_preread on;'
     echo '    proxy_connect_timeout 5s;'
@@ -640,8 +641,19 @@ NGINXCFG
     warn "nginx: модуль stream не подключился — 443/SNI работать не будет (проверь пакет libnginx-mod-stream)"
   fi
   nginx_tune_limits
+  ipv6_ingress_sync
+  ipv6_udp_listen_sync
+  # легаси-таймер stack-heal (heal_once удалён из скрипта) — дочищаем у старых
+  # установок: иначе он каждые 2 минуты падает с «heal_once: command not found»
+  if [[ -e /etc/systemd/system/stack-heal.timer || -e /etc/systemd/system/stack-heal.service ]]; then
+    uninstall_heal_timer >/dev/null 2>&1 || true
+  fi
   # certbot deploy-hook: после автопродления сервисы должны перечитать серт
   command -v certbot >/dev/null 2>&1 && { cert_deploy_hook_install 2>/dev/null || true; }
+  # бэкап БД x-ui в Telegram: скрипт + systemd-сервис (таймер ведёт бот)
+  [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] && { xui_db_backup_install 2>/dev/null || true; }
+  # плановый снимок состояния стека (auto-* в /root/stack-backups) раз в сутки
+  [[ -f /etc/systemd/system/stack-backup.timer ]] || stack_backup_timer_install 2>/dev/null || true
   conntrack_tune
 }
 
@@ -693,6 +705,99 @@ nginx_tune_limits() {
   return 0
 }
 
+# --- IPv6 ingress -----------------------------------------------------------
+# Внутренние сервисы (x-ui, панель, подписки, decoy, upstream'ы) остаются на
+# 127.0.0.1 — nginx проксирует в них сам. Для клиентов ПО IPv6-адресу нужен
+# внешний listen [::]:443 (SNI-роутер) и [::]:80 (ACME/redirect). Включается
+# автоматически, только если у сервера есть глобальный IPv6-адрес.
+ipv6_global_present() {
+  ip -6 addr show scope global 2>/dev/null | grep -qE 'inet6[[:space:]]+[0-9a-fA-F:]+/[0-9]+'
+}
+
+# Добавить listen [::]:443; в SNI-роутер (0 — изменили файл).
+ipv6_fix_sni_file() {   # <file>
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:443([[:space:]]|;)' "$f" 2>/dev/null && return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+443[[:space:]]*;' "$f" 2>/dev/null || return 1
+  sed -i -E '0,/^([[:space:]]*)listen[[:space:]]+443[[:space:]]*;/s//&\n\1listen [::]:443;/' "$f"
+}
+
+# Добавить listen [::]:80 default_server; в HTTP-блок stack.conf.
+ipv6_fix_http_file() {   # <file>
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:80([[:space:]]|;)' "$f" 2>/dev/null && return 1
+  grep -qE '^[[:space:]]*listen[[:space:]]+80([[:space:]]+default_server)?[[:space:]]*;' "$f" 2>/dev/null || return 1
+  sed -i -E '0,/^([[:space:]]*)listen[[:space:]]+80([[:space:]]+default_server)?[[:space:]]*;/s//&\n\1listen [::]:80 default_server;/' "$f"
+}
+
+# Идемпотентно включить IPv6 на уже настроенном сервере (с откатом при ошибке).
+ipv6_ingress_sync() {   # [quiet]
+  local quiet="${1:-}"
+  ipv6_global_present || return 0
+  local changed=0 bak=""
+  bak=$(mktemp -d /tmp/sm-ipv6.XXXXXX 2>/dev/null || true)
+  if [[ -n "$bak" ]]; then
+    [[ -n "${SNI_CONF:-}" && -f "$SNI_CONF" ]] && cp -a "$SNI_CONF" "$bak/sni.conf" 2>/dev/null || true
+    [[ -n "${STACK_CONF:-}" && -f "$STACK_CONF" ]] && cp -a "$STACK_CONF" "$bak/stack.conf" 2>/dev/null || true
+  fi
+  if [[ -n "${SNI_CONF:-}" ]] && ipv6_fix_sni_file "$SNI_CONF"; then changed=1; fi
+  if [[ -n "${STACK_CONF:-}" ]] && ipv6_fix_http_file "$STACK_CONF"; then changed=1; fi
+  if (( changed )); then
+    if ! nginx -t >/dev/null 2>&1; then
+      [[ -n "$bak" && -f "$bak/sni.conf" ]] && cp -a "$bak/sni.conf" "$SNI_CONF" 2>/dev/null || true
+      [[ -n "$bak" && -f "$bak/stack.conf" ]] && cp -a "$bak/stack.conf" "$STACK_CONF" 2>/dev/null || true
+      [[ -n "$quiet" ]] || warn "IPv6: nginx -t не прошёл — правки listen [::] откатаны"
+      [[ -n "$bak" ]] && rm -rf "$bak"
+      return 0
+    fi
+    nginx_reload >/dev/null 2>&1 || true
+    [[ -n "$quiet" ]] || log "nginx: включён приём IPv6 (listen [::]:443 и [::]:80)"
+  fi
+  [[ -n "$bak" ]] && rm -rf "$bak"
+  return 0
+}
+
+# Существующие hysteria-инбаунды на IPv6-сервере слушают ''/0.0.0.0 (только IPv4).
+# Переводим их listen на "::" (dual-stack). БД правим при остановленном x-ui,
+# со страховочной копией (sqlite backup API) и откатом при сбое запуска.
+ipv6_udp_listen_sync() {
+  ipv6_global_present || return 0
+  [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || return 0
+  local n
+  n=$(sqlite3 -cmd ".timeout 3000" "$XUI_DB" "SELECT COUNT(*) FROM inbounds WHERE protocol='hysteria' AND enable=1 AND COALESCE(listen,'') IN ('','0.0.0.0');" 2>/dev/null | tr -d '[:space:]')
+  [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) || return 0
+  local bk="/root/stack-backups/x-ui-pre-ipv6udp-$(date +%Y%m%d-%H%M%S).db"
+  mkdir -p /root/stack-backups 2>/dev/null || true
+  local was=false
+  systemctl is-active --quiet x-ui 2>/dev/null && was=true
+  [[ "$was" == true ]] && systemctl stop x-ui 2>/dev/null || true
+  python3 - "$XUI_DB" "$bk" <<'PYIPV6UDP' 2>/dev/null || true
+import sqlite3, sys
+try:
+    src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=30)
+    dst = sqlite3.connect(sys.argv[2])
+    try: src.backup(dst)
+    finally: dst.close(); src.close()
+except Exception:
+    pass
+PYIPV6UDP
+  sqlite3 -cmd ".timeout 3000" "$XUI_DB" "UPDATE inbounds SET listen='::' WHERE protocol='hysteria' AND enable=1 AND COALESCE(listen,'') IN ('','0.0.0.0');" 2>/dev/null || true
+  [[ "$was" == true ]] && systemctl start x-ui 2>/dev/null || true
+  sleep 1
+  if [[ "$was" == true ]] && ! systemctl is-active --quiet x-ui; then
+    systemctl stop x-ui 2>/dev/null || true
+    [[ -s "$bk" ]] && cp -f "$bk" "$XUI_DB" 2>/dev/null || true
+    rm -f "${XUI_DB}-wal" "${XUI_DB}-shm" 2>/dev/null || true
+    systemctl start x-ui 2>/dev/null || true
+    warn "IPv6 UDP: x-ui не поднялся — listen hysteria откатан"
+    return 0
+  fi
+  log "IPv6 UDP: hysteria-инбаунды переведены на listen :: (dual-stack): $n"
+  return 0
+}
+
 get_random_port() { echo $(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 )); }
 gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "$1"; }
 
@@ -732,7 +837,9 @@ conntrack_tune() {
   mkdir -p /etc/sysctl.d /etc/modprobe.d 2>/dev/null || true
   cat > "$f" <<EOF 2>/dev/null || true
 # stack-manager: conntrack-guard — на малых ВМ дефолтная таблица (8192) забивается
-net.netfilter.nf_conntrack_max = $want
+# '-' = optional: на boot nf_conntrack может быть ещё не загружен (ошибка — не страшна;
+# фактический максимум задаёт hashsize в modprobe-опции ниже / runtime sysctl -w).
+-net.netfilter.nf_conntrack_max = $want
 EOF
   # hashsize — параметр модуля, через sysctl не пишется: задаём опцией modprobe
   cat > "$mf" <<EOF 2>/dev/null || true
@@ -2154,7 +2261,23 @@ auto_backup_stack() {
   local bd="/root/stack-backups/auto-$(date +%Y%m%d-%H%M%S)"
   local saved=false
   mkdir -p "$bd" 2>/dev/null || return 0
-  [[ -f "$XUI_DB" ]] && { cp -a "$XUI_DB" "$bd/" 2>/dev/null && saved=true; }
+  # x-ui.db работает в WAL: простой cp основного файла теряет свежие транзакции
+  # из -wal (снимок получается устаревшим/несогласованным). Снимаем через
+  # sqlite backup API; при отсутствии python3 — старый fallback cp.
+  if [[ -f "$XUI_DB" ]]; then
+    if python3 - "$XUI_DB" "$bd/x-ui.db" <<'PYAUTOBK' 2>/dev/null
+import sqlite3, sys
+src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=30)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+finally:
+    dst.close(); src.close()
+PYAUTOBK
+    then saved=true
+    else cp -a "$XUI_DB" "$bd/" 2>/dev/null && saved=true
+    fi
+  fi
   for f in /etc/nginx/sites-available/stack.conf /etc/nginx/sites-enabled/stack.conf \
            /etc/nginx/streams-enabled/sni-router.conf /etc/nginx/streams-available/sni-router.conf; do
     [[ -f "$f" ]] && cp -a "$f" "$bd/" 2>/dev/null && saved=true
@@ -2761,12 +2884,17 @@ EOF
     awg)
       sniffing_json='' ;;   # kernel-инбаунд: без sniffing (как у созданных в UI)
   esac
-  local listen
+  local listen udp_bind="0.0.0.0"
+  # IPv6: если у сервера есть глобальный IPv6, UDP-инбаунды Xray (hysteria2,
+  # generic udp) слушаем на "::" — dual-stack (IPv4-mapped + IPv6). AWG —
+  # kernel-интерфейс (адрес в settings не задаётся, слушает все адреса).
+  ipv6_global_present && udp_bind="::"
   case "$proto" in
-    qwdtt|csqtt|hysteria) listen="" ;;          # порт живёт в settings.listenAddr
-    tproxy)               listen="127.0.0.1" ;; # наружу только через nginx 443
-    awg)                  listen="" ;;          # порт живёт в settings (ListenPort конфига)
-    *) [[ "$net" == "udp" ]] && listen="0.0.0.0" || listen="127.0.0.1" ;;
+    qwdtt|csqtt) listen="" ;;          # порт живёт в settings.listenAddr (IPv4 sidecar)
+    hysteria)    listen="$udp_bind" ;; # xray udp: 0.0.0.0 (IPv4) или :: (dual-stack)
+    tproxy)      listen="127.0.0.1" ;; # наружу только через nginx 443
+    awg)         listen="" ;;          # порт живёт в settings (ListenPort конфига)
+    *) [[ "$net" == "udp" ]] && listen="$udp_bind" || listen="127.0.0.1" ;;
   esac
   local tag_name="inbound-$port"
   case "$proto" in
@@ -4362,6 +4490,8 @@ uninstall_heal_timer() {
   systemctl disable --now stack-heal.timer 2>/dev/null || true
   rm -f /etc/systemd/system/stack-heal.service /etc/systemd/system/stack-heal.timer
   systemctl daemon-reload 2>/dev/null || true
+  # убрать «not-found failed» из systemctl --failed после удаления юнита
+  systemctl reset-failed stack-heal.service 2>/dev/null || true
 }
 
 # =====================================================================
@@ -6954,6 +7084,8 @@ server {
 }
 EOF
   fi
+  # IPv6: если у сервера есть глобальный IPv6 — слушаем :443 и на [::]
+  ipv6_global_present && ipv6_fix_sni_file "$SNI_CONF" >/dev/null 2>&1 || true
 }
 sni_upstream_add() {
   local name="$1" port="$2"
@@ -10168,6 +10300,7 @@ initial_setup() {
     echo
     echo "server {"
     echo "    listen 443;"
+    ipv6_global_present && echo "    listen [::]:443;"
     echo "    proxy_pass \$backend;"
     echo "    ssl_preread on;"
     echo "    proxy_connect_timeout 5s;"
@@ -10317,6 +10450,8 @@ server {
 }
 EOF
   }
+  # IPv6: если у сервера есть глобальный IPv6 — слушаем :80 и на [::]
+  ipv6_global_present && ipv6_fix_http_file "$STACK_CONF" >/dev/null 2>&1 || true
 
   for id in "${INB_IDS[@]}"; do
     [[ "${HIDE[$id]}" == true ]] || continue
@@ -13160,7 +13295,10 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+  # без сервиса и скрипта таймер падает «unit ... not loaded» — создаём их
+  xui_db_backup_install 2>/dev/null || true
   systemctl daemon-reload
+  systemctl reset-failed xui-db-backup.service xui-db-backup.timer 2>/dev/null || true
   systemctl enable --now xui-db-backup.timer >/dev/null 2>&1
   printf '✅ Бэкап: %s (OnCalendar=%s). Документ будет приходить в этот чат.' "$name" "$cal"
 }
@@ -13173,11 +13311,11 @@ EV_XRAY=1                              # Сбой Xray
 EV_NODE=1; NODE_FAILS=1; EV_NODEUP=0   # Узел ⛔ / ↩️
 EV_CPU=0; CPU_TH=90; EV_RAM=0; RAM_TH=90  # Система (в панели по умолчанию выкл)
 EV_LOGIN=1                             # Попытка входа
-EV_NGINX=1; EV_ADG=1; EV_DISK=0; DISK_TH=85; EV_CERT=1; EV_BKFAIL=1  # nginx/adguard упал, диск, серты ≤7д, бэкап упал
+EV_NGINX=1; EV_ADG=1; EV_DISK=0; DISK_TH=85; EV_CERT=1; EV_BKFAIL=1; EV_DNS=1  # nginx/adguard/диск/серты/бэкап/ошибки Xray DNS
 OUT_CNT=0; OUT_BAD=0; XRAY_BAD=0; XRAY_LAST=0
 NODE_CNT=0; NODE_BAD=0; NODE_LAST=0
 CPU_LAST=0; RAM_LAST=0
-NGX_BAD=0; NGX_LAST=0; ADG_BAD=0; ADG_LAST=0; DISK_LAST=0; CERT_LAST=0; CERT_CHK=-3600; BKF_LAST=0
+NGX_BAD=0; NGX_LAST=0; ADG_BAD=0; ADG_LAST=0; DISK_LAST=0; CERT_LAST=0; CERT_CHK=-3600; BKF_LAST=0; XDNS_LAST=0
 LOG_POS=0; LAST_MON=-1
 
 mon_load() {
@@ -13193,7 +13331,7 @@ mon_load() {
       EV_CPU) EV_CPU=$v ;; CPU_TH) CPU_TH=$v ;; EV_RAM) EV_RAM=$v ;; RAM_TH) RAM_TH=$v ;;
       EV_LOGIN) EV_LOGIN=$v ;;
       EV_NGINX) EV_NGINX=$v ;; EV_ADG) EV_ADG=$v ;; EV_DISK) EV_DISK=$v ;; DISK_TH) DISK_TH=$v ;;
-      EV_CERT) EV_CERT=$v ;; EV_BKFAIL) EV_BKFAIL=$v ;;
+      EV_CERT) EV_CERT=$v ;; EV_BKFAIL) EV_BKFAIL=$v ;; EV_DNS) EV_DNS=$v ;; XDNS_LAST) XDNS_LAST=$v ;;
       OUT_CNT) OUT_CNT=$v ;; OUT_BAD) OUT_BAD=$v ;; XRAY_BAD) XRAY_BAD=$v ;; XRAY_LAST) XRAY_LAST=$v ;;
       NODE_CNT) NODE_CNT=$v ;; NODE_BAD) NODE_BAD=$v ;; NODE_LAST) NODE_LAST=$v ;;
       CPU_LAST) CPU_LAST=$v ;; RAM_LAST) RAM_LAST=$v ;;
@@ -13226,6 +13364,8 @@ EV_DISK=$EV_DISK
 DISK_TH=$DISK_TH
 EV_CERT=$EV_CERT
 EV_BKFAIL=$EV_BKFAIL
+EV_DNS=$EV_DNS
+XDNS_LAST=$XDNS_LAST
 NGX_BAD=$NGX_BAD
 NGX_LAST=$NGX_LAST
 ADG_BAD=$ADG_BAD
@@ -13378,6 +13518,15 @@ ${bad}Перевыпусти через stack-manager › серты."
     st=$(systemctl is-failed xui-db-backup.service 2>/dev/null)
     if [[ "$st" == "failed" ]] && (( now - BKF_LAST >= 21600 )); then
       mon_alert "💾 <b>Бэкап БД упал</b> — детали: journalctl -u xui-db-backup"; BKF_LAST=$now
+    fi
+  fi
+  # Xray DNS: ошибки DoH за последние 10 минут (≥3) → алерт, не чаще раза в 30 мин
+  if (( EV_DNS == 1 && now - XDNS_LAST >= 1800 )); then
+    local xdn=""
+    xdn=$(journalctl -u x-ui --since '10 minutes ago' --no-pager 2>/dev/null | grep -c 'app/dns: failed to retrieve response' || true)
+    if [[ "$xdn" =~ ^[0-9]+$ ]] && (( xdn >= 3 )); then
+      mon_alert "🌐 <b>Xray DNS: ошибки</b> — ${xdn} за 10 мин. Проверь DoH (DNS Xray / журнал x-ui)."
+      XDNS_LAST=$now
     fi
   fi
   mon_save
@@ -13854,6 +14003,188 @@ while :; do
   sleep 3
 done
 }
+# =====================================================================
+# БЭКАП БАЗЫ x-ui → Telegram админу
+# =====================================================================
+# Бот (кнопка «💾 Бэкап БД») и таймер xui-db-backup.timer вызывают
+# /usr/local/sbin/xui-db-backup.sh, а мониторинг смотрит на
+# xui-db-backup.service. До этого ни скрипта, ни сервиса не существовало:
+# таймер падал с «unit xui-db-backup.service to trigger not loaded», бэкапы
+# не делались. Создаём оба идемпотентно; таймер (расписание) ведёт бот.
+xui_db_backup_install() {
+  [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || return 0
+  local script=/usr/local/sbin/xui-db-backup.sh
+  local unit=/etc/systemd/system/xui-db-backup.service
+  mkdir -p /usr/local/sbin /etc/systemd/system 2>/dev/null || true
+  cat > "$script" <<'XUIDBBACKUP' 2>/dev/null || return 1
+#!/usr/bin/env bash
+# stack-manager: консистентный бэкап базы x-ui → документ в Telegram админу.
+# После успешной отправки локальная копия удаляется. Токен в вывод не попадает.
+set -uo pipefail
+DB="${XUI_DB:-/etc/x-ui/x-ui.db}"
+ENV_FILE="/root/.tg-stack-bot.env"
+OUT_FILE="/root/.tg-stack-bot-out.env"
+fail() { echo "❌ Бэкап x-ui.db: $*"; exit 1; }
+[[ -f "$DB" ]] || fail "база не найдена ($DB)"
+[[ -r "$ENV_FILE" ]] || fail "нет $ENV_FILE (BOT_TOKEN/ADMIN_CHAT_ID)"
+BOT_TOKEN=$(grep -a '^BOT_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
+ADMIN_CHAT_ID=$(grep -a '^ADMIN_CHAT_ID=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
+[[ -n "$BOT_TOKEN" && -n "$ADMIN_CHAT_ID" ]] || fail "в $ENV_FILE не заданы BOT_TOKEN/ADMIN_CHAT_ID"
+umask 077
+td=$(mktemp -d /tmp/xui-db-backup.XXXXXX 2>/dev/null) || fail "mktemp"
+trap 'rm -rf "$td"' EXIT
+ts=$(date +%Y%m%d-%H%M%S)
+file="$td/x-ui-backup-$ts.db"
+# Согласованный снимок SQLite (учитывает WAL и не блокирует панель надолго)
+python3 - "$DB" "$file" <<'PYBK' || fail "не удалось снять копию БД"
+import sqlite3, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+src = sqlite3.connect("file:%s?mode=ro" % src_path, uri=True, timeout=30)
+dst = sqlite3.connect(dst_path)
+try:
+    src.backup(dst)
+finally:
+    dst.close(); src.close()
+PYBK
+[[ -s "$file" ]] || fail "снимок пустой"
+ic=$(sqlite3 "$file" "PRAGMA integrity_check;" 2>/dev/null | head -1)
+[[ "$ic" == "ok" ]] || fail "integrity_check: ${ic:-ошибка}"
+tc=$(sqlite3 "$file" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';" 2>/dev/null | tr -d '[:space:]')
+[[ "$tc" =~ ^[0-9]+$ ]] && (( tc > 0 )) || fail "в снимке нет таблиц"
+sz=$(du -h "$file" | awk '{print $1}')
+# прокси Telegram-выхода — как у бота (state-файл может отсутствовать → напрямую)
+proxy=""
+if [[ -r "$OUT_FILE" ]]; then
+  om=$(grep -a '^TG_OUT_MODE=' "$OUT_FILE" | tail -1 | cut -d= -f2-)
+  op=$(grep -a '^TG_OUT_PORT=' "$OUT_FILE" | tail -1 | cut -d= -f2-)
+  sb=$(grep -a '^TG_SOCKS_B64=' "$OUT_FILE" | tail -1 | cut -d= -f2-)
+  case "$om" in
+    outbound) [[ "$op" =~ ^[0-9]+$ ]] && proxy="socks5h://127.0.0.1:$op" ;;
+    socks)    proxy=$(printf '%s' "$sb" | base64 -d 2>/dev/null || true) ;;
+  esac
+fi
+cap="💾 x-ui.db — $(date '+%d.%m.%Y %H:%M') · $sz · таблиц: $tc"
+args=(-sS --max-time 120 -o "$td/resp" -w '%{http_code}')
+[[ -n "$proxy" ]] && args+=(--proxy "$proxy")
+args+=(-F "chat_id=$ADMIN_CHAT_ID" -F "caption=$cap" -F "document=@$file")
+http=$(curl "${args[@]}" "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" 2>/dev/null || true)
+ok=$(jq -r '.ok // false' "$td/resp" 2>/dev/null || true)
+if [[ "$ok" == "true" ]]; then
+  echo "✅ Бэкап x-ui.db отправлен в Telegram (${sz}, таблиц: ${tc})"
+  exit 0
+fi
+desc=$(jq -r '.description // ""' "$td/resp" 2>/dev/null | head -c 200)
+fail "Telegram не принял документ (HTTP ${http:-?}${desc:+: $desc})"
+XUIDBBACKUP
+  chmod 755 "$script" 2>/dev/null || true
+  # ── восстановление x-ui.db из снимка (.db, который пришёл в Telegram) ──
+  local restore=/usr/local/sbin/xui-db-restore.sh
+  cat > "$restore" <<'XUIDBRESTORE' 2>/dev/null || true
+#!/usr/bin/env bash
+# stack-manager: восстановление x-ui.db из файла бэкапа (SQLite-снимок .db).
+# Использование: xui-db-restore.sh /path/to/x-ui-backup-YYYYmmdd-HHMMSS.db
+# Делает страховочную копию текущей БД (WAL-безопасно); при сбое старта x-ui
+# откатывает прежнюю БД.
+set -uo pipefail
+SRC="${1:-}"
+DB="${XUI_DB:-/etc/x-ui/x-ui.db}"
+fail() { echo "❌ Восстановление x-ui.db: $*"; exit 1; }
+[[ -n "$SRC" ]] || fail "укажи файл бэкапа: $0 /path/to/x-ui-backup.db"
+[[ -f "$SRC" && -s "$SRC" ]] || fail "файл бэкапа не найден/пуст: $SRC"
+command -v sqlite3 >/dev/null || fail "нет sqlite3"
+ic=$(sqlite3 "$SRC" "PRAGMA integrity_check;" 2>/dev/null | head -1)
+[[ "$ic" == "ok" ]] || fail "бэкап повреждён (integrity_check: ${ic:-ошибка})"
+tables=$(sqlite3 "$SRC" "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('settings','inbounds');" 2>/dev/null | sort | tr '\n' ' ')
+[[ "$tables" == *inbounds* && "$tables" == *settings* ]] || fail "это не похоже на x-ui.db (нет settings/inbounds)"
+ts=$(date +%Y%m%d-%H%M%S)
+bakdir=/root/stack-backups
+mkdir -p "$bakdir" 2>/dev/null || true
+safety="$bakdir/x-ui-pre-restore-$ts.db"
+# текущую БД тоже сохраняем согласованно (WAL учитывается)
+python3 - "$DB" "$safety" <<'PYSAFE' 2>/dev/null || true
+import sqlite3, sys
+try:
+    src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=30)
+    dst = sqlite3.connect(sys.argv[2])
+    try: src.backup(dst)
+    finally: dst.close(); src.close()
+except Exception:
+    pass
+PYSAFE
+systemctl stop x-ui 2>/dev/null || true
+sleep 1
+mode=$(stat -c '%a' "$DB" 2>/dev/null || echo 600)
+cp -f "$SRC" "$DB" || { systemctl start x-ui 2>/dev/null || true; fail "не удалось записать $DB"; }
+chmod "$mode" "$DB" 2>/dev/null || chmod 600 "$DB"
+rm -f "${DB}-wal" "${DB}-shm" 2>/dev/null || true
+systemctl start x-ui 2>/dev/null || true
+sleep 2
+if systemctl is-active --quiet x-ui; then
+  echo "✅ x-ui.db восстановлена из $(basename "$SRC"); x-ui active. Страховочная копия: $safety"
+  exit 0
+fi
+echo "⚠️ x-ui не поднялся — откатываю прежнюю БД"
+systemctl stop x-ui 2>/dev/null || true
+cp -f "$safety" "$DB" 2>/dev/null || true
+rm -f "${DB}-wal" "${DB}-shm" 2>/dev/null || true
+systemctl start x-ui 2>/dev/null || true
+fail "восстановление отменено — сервис не запустился на новом снимке"
+XUIDBRESTORE
+  chmod 755 "$restore" 2>/dev/null || true
+  cat > "$unit" <<'XUIDBUNIT' 2>/dev/null || return 1
+[Unit]
+Description=x-ui DB backup -> Telegram admin (stack-manager)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/xui-db-backup.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=180
+XUIDBUNIT
+  chmod 644 "$unit" 2>/dev/null || true
+  systemctl daemon-reload 2>/dev/null || true
+  return 0
+}
+
+# Плановые снимки состояния стека (auto-* в /root/stack-backups, хранятся 5):
+# stack-backup.timer → stack-manager.sh --auto-backup → auto_backup_stack.
+stack_backup_timer_install() {
+  local svc=/etc/systemd/system/stack-backup.service
+  local tmr=/etc/systemd/system/stack-backup.timer
+  cat > "$svc" <<'STACKBKSVC' 2>/dev/null || return 1
+[Unit]
+Description=stack-manager scheduled snapshot (auto-* in /root/stack-backups)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/stack-manager.sh --auto-backup
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=300
+STACKBKSVC
+  cat > "$tmr" <<'STACKBKTMR' 2>/dev/null || return 1
+[Unit]
+Description=stack-manager scheduled snapshot timer (daily)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+STACKBKTMR
+  chmod 644 "$svc" "$tmr" 2>/dev/null || true
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable --now stack-backup.timer >/dev/null 2>&1 || true
+  return 0
+}
+
+# =====================================================================
 # PRE-INSTALL SNAPSHOT — снимок всего, во что скрипт может вмешаться.
 # Делается при первом запуске (по согласию пользователя) или через раздел 5 → Pre-install snapshot.
 # Хранится в /root/stack-backups/pre-install-<timestamp>/
@@ -14776,19 +15107,35 @@ else:
     host_map = {}
     for h in hosts:
         host_map[h] = ip
+    # Self-hosted DoH (5/6) может периодически тормозить/падать (как показала
+    # практика: context deadline exceeded у Xray → «VPN зависает»). Поэтому для
+    # него основной — быстрый публичный Cloudflare DoH (timeout 2s), а
+    # self-hosted AdGuard — резервный (подключается только при сбое основного).
+    use_fallback = mode in ("5", "6")
+    if use_fallback:
+        for h in ("cloudflare-dns.com", "one.one.one.one"):
+            host_map.setdefault(h, "1.1.1.1")
+        servers = [
+            {"address": "https://cloudflare-dns.com/dns-query", "skipFallback": False,
+             "queryStrategy": "UseIPv4", "timeoutMs": 2000},
+            {"address": url, "skipFallback": False,
+             "queryStrategy": "UseIPv4", "timeoutMs": 4000},
+        ]
+    else:
+        servers = [{"address": url, "skipFallback": True,
+                    "queryStrategy": "UseIPv4", "timeoutMs": 4000}]
     cfg["dns"] = {
         "tag": "dns_inbound",
         "queryStrategy": "UseIPv4",
         "disableCache": False,
-        "disableFallback": True,
-        "disableFallbackIfMatch": True,
+        "disableFallback": not use_fallback,
+        "disableFallbackIfMatch": not use_fallback,
         "useSystemHosts": False,
         "enableParallelQuery": False,
         "serveStale": False,
         "serveExpiredTTL": 0,
         "hosts": host_map,
-        "servers": [{"address": url, "skipFallback": True,
-                      "queryStrategy": "UseIPv4", "timeoutMs": 4000}]
+        "servers": servers
     }
     cfg["fakedns"] = None
     for ob in cfg.get("outbounds", []):
@@ -14844,6 +15191,7 @@ PYXDNS
     log "DNS Xray: системный режим (управляемый DNS удалён), routing=AsIs"
   else
     log "DNS Xray применён: $doh_url · routing=IPIfNonMatch · queryStrategy=UseIPv4"
+    [[ "$mode" == "5" || "$mode" == "6" ]] && log "  основной: Cloudflare DoH (1.1.1.1), fallback: $doh_url"
   fi
 }
 
@@ -16373,6 +16721,22 @@ stack_doctor() {
         ok "nf_conntrack: $ct_cur/$ct_max ($ct_pct%)${ct_buck:+, hashsize=$ct_buck}"
       fi
     fi
+  fi
+  # IPv6 ingress: есть глобальный IPv6 → nginx должен слушать [::]:443
+  if ipv6_global_present; then
+    if grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:443' "$SNI_CONF" 2>/dev/null; then
+      ok "IPv6: nginx слушает [::]:443"
+    else
+      warn2 "у сервера есть IPv6, но nginx не слушает [::]:443 — VPN по IPv6 не работает"
+      hint "перезапусти скрипт (ensure_deps → ipv6_ingress_sync) или п.1"
+    fi
+  fi
+  # Xray DNS: ошибки DoH за последний час — типичный признак «VPN зависает»
+  local xdns_err=""
+  xdns_err=$(journalctl -u x-ui --since '1 hour ago' --no-pager 2>/dev/null | grep -c 'app/dns: failed to retrieve response' || true)
+  if [[ "$xdns_err" =~ ^[0-9]+$ ]] && (( xdns_err > 0 )); then
+    warn2 "Xray DNS: $xdns_err ошибок за последний час (DoH отвечает медленно/недоступен)"
+    hint "п.7 → DNS Xray: публичный DoH (2/3/4) или self-hosted с fallback"
   fi
 
   echo -e "${B}— Сертификаты (истекают < 14 дн — [!]) —${N}"
@@ -19315,6 +19679,16 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   if [[ "${1:-}" == "--bot" ]]; then
     run_bot
     exit $?
+  fi
+  # 📦 Плановый снимок стека (stack-backup.timer): bash stack-manager.sh --auto-backup
+  # Без меню и вопросов: detect_env → auto_backup_stack (auto-* в /root/stack-backups).
+  if [[ "${1:-}" == "--auto-backup" ]]; then
+    detect_env
+    # снимок только читает БД/конфиги и пишет в /root/stack-backups — безопасен
+    # и на legacy-установках без маркера .stack-configured
+    [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || exit 0
+    auto_backup_stack
+    exit 0
   fi
   # 🩺 разовая read-only проверка здоровья без меню: bash stack-manager.sh --status
   # (тот же набор, что в самодиагностике; exit-код 1 — есть проблемы, удобно для cron)

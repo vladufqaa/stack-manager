@@ -78,6 +78,22 @@ stack_doctor() {
       fi
     fi
   fi
+  # IPv6 ingress: есть глобальный IPv6 → nginx должен слушать [::]:443
+  if ipv6_global_present; then
+    if grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:443' "$SNI_CONF" 2>/dev/null; then
+      ok "IPv6: nginx слушает [::]:443"
+    else
+      warn2 "у сервера есть IPv6, но nginx не слушает [::]:443 — VPN по IPv6 не работает"
+      hint "перезапусти скрипт (ensure_deps → ipv6_ingress_sync) или п.1"
+    fi
+  fi
+  # Xray DNS: ошибки DoH за последний час — типичный признак «VPN зависает»
+  local xdns_err=""
+  xdns_err=$(journalctl -u x-ui --since '1 hour ago' --no-pager 2>/dev/null | grep -c 'app/dns: failed to retrieve response' || true)
+  if [[ "$xdns_err" =~ ^[0-9]+$ ]] && (( xdns_err > 0 )); then
+    warn2 "Xray DNS: $xdns_err ошибок за последний час (DoH отвечает медленно/недоступен)"
+    hint "п.7 → DNS Xray: публичный DoH (2/3/4) или self-hosted с fallback"
+  fi
 
   echo -e "${B}— Сертификаты (истекают < 14 дн — [!]) —${N}"
   local ldir crt end_left
