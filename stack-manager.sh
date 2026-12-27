@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-STACK_MANAGER_VERSION="1.0.47"
+STACK_MANAGER_VERSION="1.0.48"
 # =====================================================================
 # stack-manager.sh — управление SNI-стеком (3x-ui/LucX + AdGuard)
 #   - Установка AdGuard Home (если не установлен)
@@ -14004,32 +14004,38 @@ while :; do
 done
 }
 # =====================================================================
-# БЭКАП БАЗЫ x-ui → Telegram админу
+# БЭКАП БАЗЫ x-ui → Telegram админу (если бот есть) или локально
 # =====================================================================
 # Бот (кнопка «💾 Бэкап БД») и таймер xui-db-backup.timer вызывают
 # /usr/local/sbin/xui-db-backup.sh, а мониторинг смотрит на
 # xui-db-backup.service. До этого ни скрипта, ни сервиса не существовало:
 # таймер падал с «unit xui-db-backup.service to trigger not loaded», бэкапы
-# не делались. Создаём оба идемпотентно; таймер (расписание) ведёт бот.
+# не делались. Создаём оба идемпотентно; если бот не установлен (нет
+# /root/.tg-stack-bot.env) — бэкап сохраняется локально в
+# /root/stack-backups/xui-db-*.db, последние 7; никуда не шлётся.
 xui_db_backup_install() {
   [[ -n "${XUI_DB:-}" && -f "$XUI_DB" ]] || return 0
   local script=/usr/local/sbin/xui-db-backup.sh
   local unit=/etc/systemd/system/xui-db-backup.service
+  local timer=/etc/systemd/system/xui-db-backup.timer
   mkdir -p /usr/local/sbin /etc/systemd/system 2>/dev/null || true
   cat > "$script" <<'XUIDBBACKUP' 2>/dev/null || return 1
 #!/usr/bin/env bash
-# stack-manager: консистентный бэкап базы x-ui → документ в Telegram админу.
-# После успешной отправки локальная копия удаляется. Токен в вывод не попадает.
+# stack-manager: консистентный бэкап базы x-ui.
+# Есть TG-бот (BOT_TOKEN/ADMIN_CHAT_ID в /root/.tg-stack-bot.env) → документ
+# уходит в Telegram админу, локальная копия удаляется. Бота нет → снимок
+# остаётся локально в /root/stack-backups/xui-db-*.db (храним последние 7).
 set -uo pipefail
 DB="${XUI_DB:-/etc/x-ui/x-ui.db}"
 ENV_FILE="/root/.tg-stack-bot.env"
 OUT_FILE="/root/.tg-stack-bot-out.env"
 fail() { echo "❌ Бэкап x-ui.db: $*"; exit 1; }
 [[ -f "$DB" ]] || fail "база не найдена ($DB)"
-[[ -r "$ENV_FILE" ]] || fail "нет $ENV_FILE (BOT_TOKEN/ADMIN_CHAT_ID)"
-BOT_TOKEN=$(grep -a '^BOT_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
-ADMIN_CHAT_ID=$(grep -a '^ADMIN_CHAT_ID=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
-[[ -n "$BOT_TOKEN" && -n "$ADMIN_CHAT_ID" ]] || fail "в $ENV_FILE не заданы BOT_TOKEN/ADMIN_CHAT_ID"
+BOT_TOKEN=""; ADMIN_CHAT_ID=""
+if [[ -r "$ENV_FILE" ]]; then
+  BOT_TOKEN=$(grep -a '^BOT_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
+  ADMIN_CHAT_ID=$(grep -a '^ADMIN_CHAT_ID=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')
+fi
 umask 077
 td=$(mktemp -d /tmp/xui-db-backup.XXXXXX 2>/dev/null) || fail "mktemp"
 trap 'rm -rf "$td"' EXIT
@@ -14052,6 +14058,17 @@ ic=$(sqlite3 "$file" "PRAGMA integrity_check;" 2>/dev/null | head -1)
 tc=$(sqlite3 "$file" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';" 2>/dev/null | tr -d '[:space:]')
 [[ "$tc" =~ ^[0-9]+$ ]] && (( tc > 0 )) || fail "в снимке нет таблиц"
 sz=$(du -h "$file" | awk '{print $1}')
+# Бота нет / не настроен — локальный режим: без Telegram, с ротацией (7 шт.)
+if [[ -z "$BOT_TOKEN" || -z "$ADMIN_CHAT_ID" ]]; then
+  ldir=/root/stack-backups
+  mkdir -p "$ldir" 2>/dev/null || fail "не удалось создать $ldir"
+  dest="$ldir/x-ui-db-$ts.db"
+  cp -f "$file" "$dest" 2>/dev/null || fail "не удалось сохранить $dest"
+  chmod 600 "$dest" 2>/dev/null || true
+  ls -1t "$ldir"/x-ui-db-*.db 2>/dev/null | tail -n +8 | xargs -r rm -f 2>/dev/null || true
+  echo "✅ Бэкап x-ui.db сохранён локально: $dest (${sz}, таблиц: ${tc}; храним последние 7)"
+  exit 0
+fi
 # прокси Telegram-выхода — как у бота (state-файл может отсутствовать → напрямую)
 proxy=""
 if [[ -r "$OUT_FILE" ]]; then
@@ -14133,7 +14150,7 @@ XUIDBRESTORE
   chmod 755 "$restore" 2>/dev/null || true
   cat > "$unit" <<'XUIDBUNIT' 2>/dev/null || return 1
 [Unit]
-Description=x-ui DB backup -> Telegram admin (stack-manager)
+Description=x-ui DB backup (stack-manager): Telegram if bot installed, else local
 After=network-online.target
 Wants=network-online.target
 
@@ -14145,7 +14162,23 @@ IOSchedulingClass=idle
 TimeoutStartSec=180
 XUIDBUNIT
   chmod 644 "$unit" 2>/dev/null || true
+  # Таймер по умолчанию — ежедневно 04:00. Если расписание уже задано ботом
+  # (bk_set_schedule), существующий файл не трогаем. Без бота — локальный бэкап.
+  if [[ ! -f "$timer" ]]; then
+    cat > "$timer" <<'XUIDBTIMER' 2>/dev/null || true
+[Unit]
+Description=x-ui DB backup schedule
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+XUIDBTIMER
+    chmod 644 "$timer" 2>/dev/null || true
+  fi
   systemctl daemon-reload 2>/dev/null || true
+  systemctl enable --now xui-db-backup.timer >/dev/null 2>&1 || true
+  systemctl reset-failed xui-db-backup.service 2>/dev/null || true
   return 0
 }
 
